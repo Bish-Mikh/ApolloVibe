@@ -466,7 +466,7 @@ namespace companion_bridge {
       }
       UINT w = src->GetWidth();
       UINT h = src->GetHeight();
-      auto copy = std::make_unique<Gdiplus::Bitmap>(w, h, PixelFormat32bppARGB);
+      auto copy = std::make_unique<Gdiplus::Bitmap>(w, h, PixelFormat24bppRGB);
       Gdiplus::Graphics g(copy.get());
       g.DrawImage(src.get(), 0, 0, (int) w, (int) h);
       src.reset();
@@ -475,7 +475,7 @@ namespace companion_bridge {
     }
 
     std::unique_ptr<Gdiplus::Bitmap> resize_bitmap_fast(Gdiplus::Bitmap *src, UINT new_w, UINT new_h) {
-      auto dst = std::make_unique<Gdiplus::Bitmap>(new_w, new_h, PixelFormat32bppARGB);
+      auto dst = std::make_unique<Gdiplus::Bitmap>(new_w, new_h, PixelFormat24bppRGB);
       Gdiplus::Graphics g(dst.get());
       g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
       g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
@@ -633,12 +633,12 @@ namespace companion_bridge {
             UINT w = bmp->GetWidth();
             UINT h = bmp->GetHeight();
             UINT max_dim = std::max(w, h);
-            if (max_dim > 1920) {
-              double scale = 1920.0 / (double) max_dim;
+            if (max_dim > 1600) {
+              double scale = 1600.0 / (double) max_dim;
               bmp = resize_bitmap_fast(bmp.get(), std::max(1u, (UINT) (w * scale)), std::max(1u, (UINT) (h * scale)));
             }
             auto png_norm = encode_bitmap(bmp.get(), L"image/png");
-            while (png_norm.size() > 3400000 && bmp->GetWidth() > 800 && bmp->GetHeight() > 600) {
+            while (png_norm.size() > 2200000 && bmp->GetWidth() > 720 && bmp->GetHeight() > 540) {
               bmp = resize_bitmap_fast(bmp.get(), (UINT) (bmp->GetWidth() * 0.8), (UINT) (bmp->GetHeight() * 0.8));
               png_norm = encode_bitmap(bmp.get(), L"image/png");
             }
@@ -1378,7 +1378,14 @@ namespace companion_bridge {
           SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
         }
 
-        HANDLE hStopEvt = CreateEventW(nullptr, TRUE, FALSE, stop_evt_name.c_str());
+        SECURITY_DESCRIPTOR stop_sd {};
+        InitializeSecurityDescriptor(&stop_sd, SECURITY_DESCRIPTOR_REVISION);
+        SetSecurityDescriptorDacl(&stop_sd, TRUE, nullptr, FALSE);
+        SECURITY_ATTRIBUTES stop_sa {};
+        stop_sa.nLength = sizeof(stop_sa);
+        stop_sa.lpSecurityDescriptor = &stop_sd;
+        stop_sa.bInheritHandle = FALSE;
+        HANDLE hStopEvt = CreateEventW(&stop_sa, TRUE, FALSE, stop_evt_name.c_str());
 
         SIZE_T attr_size = 0;
         InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
