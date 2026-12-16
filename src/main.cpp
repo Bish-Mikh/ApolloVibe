@@ -201,6 +201,9 @@ int main(int argc, char *argv[]) {
   if (argc >= 2 && std::string_view(argv[1]) == "--send-file") {
     return companion_bridge::run_send_file_cli();
   }
+  if (argc >= 2 && std::string_view(argv[1]) == "--companion-worker") {
+    return companion_bridge::run_worker_cli();
+  }
 #endif
   lifetime::argv = argv;
 

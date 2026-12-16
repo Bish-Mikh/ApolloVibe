@@ -11,17 +11,27 @@ namespace companion_bridge {
   int run_send_file_cli();
 
   /**
-   * Starts the native Session-1 clipboard & file-sharing companion server on port 47998
-   * along with the lightweight Win+V clipboard history watcher.
+   * Early CLI handler for `sunshine.exe --companion-worker [--parent-pid <pid>]`.
+   * Runs the companion HTTP/clipboard/file-share server inside the active user's
+   * Medium-IL desktop session (WinSta0\Default) so Win+V, HWND clipboard ownership,
+   * Known Folders, and file ownership work natively.
+   */
+  int run_worker_cli();
+
+  /**
+   * Starts the native companion bridge:
+   * - When running as SYSTEM service, supervises a Medium-IL user-session worker.
+   * - When running directly as a desktop user, starts the bridge in-process.
    */
   void start();
 
   /**
-   * Stops the native companion server and removes any temporary SendTo shortcut.
+   * Stops the native companion server / supervised worker and removes any SendTo shortcut.
    */
   void stop();
 #else
   inline int run_send_file_cli() { return 0; }
+  inline int run_worker_cli() { return 0; }
   inline void start() {}
   inline void stop() {}
 #endif

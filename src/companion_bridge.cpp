@@ -6,13 +6,13 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <map>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -23,6 +23,8 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <tlhelp32.h>
+#include <userenv.h>
 #include <objidl.h>
 #include <shlobj.h>
 #include <shobjidl.h>
@@ -36,6 +38,10 @@
 
 #include "logging.h"
 
+#ifndef PROC_THREAD_ATTRIBUTE_JOB_LIST
+  #define PROC_THREAD_ATTRIBUTE_JOB_LIST ProcThreadAttributeValue(13, FALSE, TRUE, FALSE)
+#endif
+
 namespace companion_bridge {
   namespace fs = std::filesystem;
   namespace asio = boost::asio;
@@ -47,12 +53,24 @@ namespace companion_bridge {
     constexpr size_t kStreamChunkBytes = 512 * 1024;
     constexpr size_t kHistoryMax = 20;
 
+    constexpr UINT WM_APP_CLIP_READ = WM_APP + 101;
+    constexpr UINT WM_APP_CLIP_WRITE = WM_APP + 102;
+    constexpr UINT WM_APP_CLIP_STOP = WM_APP + 103;
+
     std::atomic<bool> g_running {false};
+    std::atomic<bool> g_supervisor_running {false};
+    std::atomic<bool> g_supervisor_mode {false};
+
     std::thread g_server_thread;
-    std::thread g_watcher_thread;
+    std::thread g_clip_sta_thread;
+    std::thread g_supervisor_thread;
+
     std::unique_ptr<asio::io_context> g_ioc;
     std::unique_ptr<tcp::acceptor> g_acceptor;
     ULONG_PTR g_gdiplus_token = 0;
+
+    HWND g_clip_hwnd = nullptr;
+    HANDLE g_clip_ready_evt = nullptr;
 
     std::mutex g_clip_mtx;
     std::mutex g_hist_mtx;
@@ -201,20 +219,78 @@ namespace companion_bridge {
     }
 
     // -------------------------------------------------------------------------
-    // Active Console User Known Folders (works under SYSTEM service & user mode)
+    // Privilege / System Detection / Medium-IL Active User Token
     // -------------------------------------------------------------------------
-    HANDLE get_active_user_token() {
-      DWORD sid = WTSGetActiveConsoleSessionId();
+    bool is_running_as_system_proc() {
+      SID_IDENTIFIER_AUTHORITY nt_auth = SECURITY_NT_AUTHORITY;
+      PSID sys_sid = nullptr;
+      BOOL is_sys = FALSE;
+      if (AllocateAndInitializeSid(&nt_auth, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &sys_sid)) {
+        CheckTokenMembership(nullptr, sys_sid, &is_sys);
+        FreeSid(sys_sid);
+      }
+      return is_sys == TRUE;
+    }
+
+    void enable_privilege_ansi(const char *priv_name) {
+      HANDLE htok = nullptr;
+      if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &htok)) return;
+      LUID luid {};
+      if (LookupPrivilegeValueA(nullptr, priv_name, &luid)) {
+        TOKEN_PRIVILEGES tp {};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Luid = luid;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        AdjustTokenPrivileges(htok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+      }
+      CloseHandle(htok);
+    }
+
+    // Returns a Medium-IL user token for the active console session (never linked elevated token).
+    HANDLE query_active_medium_user_token(DWORD sid) {
       if (sid == 0xFFFFFFFF) return nullptr;
+      enable_privilege_ansi(SE_TCB_NAME);
+      enable_privilege_ansi(SE_ASSIGNPRIMARYTOKEN_NAME);
+      enable_privilege_ansi(SE_INCREASE_QUOTA_NAME);
+
       HANDLE tok = nullptr;
       if (WTSQueryUserToken(sid, &tok)) {
         return tok;
       }
-      return nullptr;
+
+      // Fallback: duplicate explorer.exe token in the same console session
+      HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+      if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe {};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+          do {
+            if (_wcsicmp(pe.szExeFile, L"explorer.exe") == 0) {
+              DWORD proc_sid = 0;
+              if (ProcessIdToSessionId(pe.th32ProcessID, &proc_sid) && proc_sid == sid) {
+                HANDLE hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                if (hproc) {
+                  HANDLE ptok = nullptr;
+                  if (OpenProcessToken(hproc, TOKEN_DUPLICATE | TOKEN_QUERY, &ptok)) {
+                    tok = ptok;
+                  }
+                  CloseHandle(hproc);
+                  if (tok) break;
+                }
+              }
+            }
+          } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+      }
+      return tok;
     }
 
     fs::path get_user_known_folder(const KNOWNFOLDERID &rfid) {
-      HANDLE tok = get_active_user_token();
+      HANDLE tok = nullptr;
+      if (is_running_as_system_proc()) {
+        tok = query_active_medium_user_token(WTSGetActiveConsoleSessionId());
+      }
       PWSTR wpath = nullptr;
       HRESULT hr = SHGetKnownFolderPath(rfid, 0, tok, &wpath);
       if (FAILED(hr) && tok != nullptr) {
@@ -289,7 +365,7 @@ namespace companion_bridge {
     }
 
     // -------------------------------------------------------------------------
-    // Dynamic SendTo Shortcut (Native COM IShellLinkW — zero PowerShell/Python)
+    // Dynamic SendTo Shortcut (Native COM IShellLinkW)
     // -------------------------------------------------------------------------
     void sync_sendto_shortcut(bool enabled) {
       fs::path sendto_dir = get_user_known_folder(FOLDERID_SendTo);
@@ -388,7 +464,6 @@ namespace companion_bridge {
         stream->Release();
         return nullptr;
       }
-      // Clone into standalone pixel buffer so we can release IStream immediately
       UINT w = src->GetWidth();
       UINT h = src->GetHeight();
       auto copy = std::make_unique<Gdiplus::Bitmap>(w, h, PixelFormat32bppARGB);
@@ -415,7 +490,6 @@ namespace companion_bridge {
       std::memcpy(&compression, dib + 16, 4);
       uint32_t pixel_offset = hdr_size + ((compression == 3 && hdr_size == 40) ? 12 : 0);
 
-      // Build 14-byte BITMAPFILEHEADER + DIB
       std::vector<uint8_t> bmp_file(14 + len);
       bmp_file[0] = 'B';
       bmp_file[1] = 'M';
@@ -432,13 +506,21 @@ namespace companion_bridge {
     }
 
     // -------------------------------------------------------------------------
-    // Windows Clipboard Read / Write (Win+V compatible PNG + CF_DIB)
+    // STA Clipboard Thread with Hidden Top-Level HWND + AddClipboardFormatListener
     // -------------------------------------------------------------------------
-    ClipItem read_windows_clipboard() {
+    bool open_clipboard_retry(HWND hwnd) {
+      for (int attempt = 0; attempt < 5; ++attempt) {
+        if (OpenClipboard(hwnd)) return true;
+        Sleep(25);
+      }
+      return false;
+    }
+
+    ClipItem read_windows_clipboard_on_hwnd(HWND hwnd) {
       ClipItem item;
       item.type = "empty";
       std::lock_guard<std::mutex> lk(g_clip_mtx);
-      if (!OpenClipboard(nullptr)) return item;
+      if (!open_clipboard_retry(hwnd)) return item;
 
       struct Guard { ~Guard() { CloseClipboard(); } } guard;
 
@@ -501,17 +583,16 @@ namespace companion_bridge {
       return item;
     }
 
-    bool write_windows_clipboard(const nlohmann::json &payload) {
+    bool write_windows_clipboard_on_hwnd(HWND hwnd, const nlohmann::json &payload) {
       std::string ctype = payload.value("type", "text");
       std::lock_guard<std::mutex> lk(g_clip_mtx);
-      if (!OpenClipboard(nullptr)) return false;
+      if (!open_clipboard_retry(hwnd)) return false;
 
       bool ok = false;
       EmptyClipboard();
 
       if (ctype == "text") {
         std::string text = payload.value("text", "");
-        // Normalize newlines to CRLF for Windows apps
         std::string norm;
         norm.reserve(text.size() + 16);
         for (size_t i = 0; i < text.size(); ++i) {
@@ -552,7 +633,6 @@ namespace companion_bridge {
             UINT w = bmp->GetWidth();
             UINT h = bmp->GetHeight();
             UINT max_dim = std::max(w, h);
-            // Fast single-pass resize so Windows 11 Win+V (< 4 MB cap) records immediately
             if (max_dim > 1920) {
               double scale = 1920.0 / (double) max_dim;
               bmp = resize_bitmap_fast(bmp.get(), std::max(1u, (UINT) (w * scale)), std::max(1u, (UINT) (h * scale)));
@@ -564,7 +644,6 @@ namespace companion_bridge {
             }
             auto bmp_bytes = encode_bitmap(bmp.get(), L"image/bmp");
 
-            // Write CF_PNG first (preferred by Windows 11 Win+V)
             if (g_cf_png && !png_norm.empty()) {
               HGLOBAL hp = GlobalAlloc(GMEM_MOVEABLE, png_norm.size());
               if (hp) {
@@ -579,7 +658,6 @@ namespace companion_bridge {
                 }
               }
             }
-            // Write CF_DIB (BMP minus 14-byte BITMAPFILEHEADER) for legacy Win32 apps
             if (bmp_bytes.size() > 14) {
               size_t dib_len = bmp_bytes.size() - 14;
               HGLOBAL hd = GlobalAlloc(GMEM_MOVEABLE, dib_len);
@@ -603,29 +681,122 @@ namespace companion_bridge {
       }
 
       CloseClipboard();
-      // Update last OS seq AFTER CloseClipboard() so watcher never echoes remote writes back
       g_last_os_seq = GetClipboardSequenceNumber();
       return ok;
     }
 
-    void clipboard_watcher_loop() {
-      g_last_os_seq = GetClipboardSequenceNumber();
-      while (g_running.load()) {
-        DWORD cur_seq = GetClipboardSequenceNumber();
-        if (cur_seq != g_last_os_seq) {
-          g_last_os_seq = cur_seq;
-          ClipItem item = read_windows_clipboard();
-          if ((item.type == "text" || item.type == "image") && !item.hash.empty() && item.hash != g_last_remote_hash) {
-            std::lock_guard<std::mutex> lk(g_hist_mtx);
-            if (g_history.empty() || g_history.back().hash != item.hash) {
-              item.seq = ++g_history_seq;
-              if (g_history.size() >= kHistoryMax) g_history.pop_front();
-              g_history.push_back(std::move(item));
+    struct WriteClipboardReq {
+      const nlohmann::json *payload = nullptr;
+      bool ok = false;
+    };
+
+    LRESULT CALLBACK clip_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+      switch (msg) {
+        case WM_CLIPBOARDUPDATE: {
+          DWORD cur_seq = GetClipboardSequenceNumber();
+          if (cur_seq != g_last_os_seq) {
+            g_last_os_seq = cur_seq;
+            ClipItem item = read_windows_clipboard_on_hwnd(hwnd);
+            if ((item.type == "text" || item.type == "image") && !item.hash.empty() && item.hash != g_last_remote_hash) {
+              std::lock_guard<std::mutex> lk(g_hist_mtx);
+              if (g_history.empty() || g_history.back().hash != item.hash) {
+                item.seq = ++g_history_seq;
+                if (g_history.size() >= kHistoryMax) g_history.pop_front();
+                g_history.push_back(std::move(item));
+              }
             }
           }
+          return 0;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        case WM_APP_CLIP_READ: {
+          auto *out = reinterpret_cast<ClipItem *>(lparam);
+          if (out) *out = read_windows_clipboard_on_hwnd(hwnd);
+          return 0;
+        }
+        case WM_APP_CLIP_WRITE: {
+          auto *req = reinterpret_cast<WriteClipboardReq *>(lparam);
+          if (req && req->payload) {
+            req->ok = write_windows_clipboard_on_hwnd(hwnd, *req->payload);
+          }
+          return 0;
+        }
+        case WM_APP_CLIP_STOP: {
+          RemoveClipboardFormatListener(hwnd);
+          DestroyWindow(hwnd);
+          PostQuitMessage(0);
+          return 0;
+        }
+        case WM_QUERYENDSESSION:
+          return TRUE;
+        case WM_ENDSESSION:
+          if (wparam) {
+            g_running.store(false);
+            sync_sendto_shortcut(false);
+            RemoveClipboardFormatListener(hwnd);
+            DestroyWindow(hwnd);
+            PostQuitMessage(0);
+          }
+          return 0;
+        case WM_DESTROY:
+          PostQuitMessage(0);
+          return 0;
       }
+      return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+
+    void clipboard_sta_loop() {
+      HINSTANCE hinst = GetModuleHandleW(nullptr);
+      WNDCLASSEXW wc {};
+      wc.cbSize = sizeof(wc);
+      wc.lpfnWndProc = clip_wnd_proc;
+      wc.hInstance = hinst;
+      wc.lpszClassName = L"ApolloVibeClipboardClass";
+      RegisterClassExW(&wc);
+
+      HWND hwnd = CreateWindowExW(
+        0,
+        L"ApolloVibeClipboardClass",
+        L"ApolloVibeClipboard",
+        WS_OVERLAPPEDWINDOW,
+        0, 0, 0, 0,
+        nullptr,
+        nullptr,
+        hinst,
+        nullptr
+      );
+
+      if (hwnd) {
+        AddClipboardFormatListener(hwnd);
+        g_last_os_seq = GetClipboardSequenceNumber();
+        g_clip_hwnd = hwnd;
+      }
+      if (g_clip_ready_evt) SetEvent(g_clip_ready_evt);
+
+      if (hwnd) {
+        MSG msg {};
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+          TranslateMessage(&msg);
+          DispatchMessageW(&msg);
+        }
+      }
+      g_clip_hwnd = nullptr;
+      UnregisterClassW(L"ApolloVibeClipboardClass", hinst);
+    }
+
+    ClipItem read_windows_clipboard() {
+      HWND hwnd = g_clip_hwnd;
+      if (!hwnd) return read_windows_clipboard_on_hwnd(nullptr);
+      ClipItem item;
+      SendMessageW(hwnd, WM_APP_CLIP_READ, 0, reinterpret_cast<LPARAM>(&item));
+      return item;
+    }
+
+    bool write_windows_clipboard(const nlohmann::json &payload) {
+      HWND hwnd = g_clip_hwnd;
+      if (!hwnd) return write_windows_clipboard_on_hwnd(nullptr, payload);
+      WriteClipboardReq req {&payload, false};
+      SendMessageW(hwnd, WM_APP_CLIP_WRITE, 0, reinterpret_cast<LPARAM>(&req));
+      return req.ok;
     }
 
     // -------------------------------------------------------------------------
@@ -672,7 +843,6 @@ namespace companion_bridge {
         }
       }
 
-      // Read HTTP status line
       asio::streambuf resp_buf;
       asio::read_until(sock, resp_buf, "\r\n", bec);
       if (bec) return false;
@@ -887,7 +1057,10 @@ namespace companion_bridge {
           if (ip.empty()) ip = peer_ip;
           uint16_t port = (uint16_t) j.value("port", 47997);
           std::string name = j.value("name", ip);
-          bool allow_send = j.value("allowSendToClient", j.value("allow_send_to_client", true));
+          bool allow_send = j.value(
+            "allowSendToClient",
+            j.value("allow_send_to_client", j.value("allow_file_download", true))
+          );
 
           {
             std::lock_guard<std::mutex> lk(g_client_mtx);
@@ -1017,7 +1190,6 @@ namespace companion_bridge {
                 rem -= got;
               }
               if (!ok) break;
-              // consume trailing \r\n
               char crlf[2];
               size_t need = 2;
               while (need > 0) {
@@ -1083,6 +1255,222 @@ namespace companion_bridge {
         if (g_running.load()) do_accept();
       });
     }
+
+    bool start_inprocess(bool log_errors) {
+      if (g_running.exchange(true)) return true;
+
+      Gdiplus::GdiplusStartupInput gdip_in;
+      Gdiplus::GdiplusStartup(&g_gdiplus_token, &gdip_in, nullptr);
+      g_cf_png = RegisterClipboardFormatW(L"PNG");
+
+      g_clip_ready_evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      g_clip_sta_thread = std::thread(clipboard_sta_loop);
+      if (g_clip_ready_evt) {
+        WaitForSingleObject(g_clip_ready_evt, 3000);
+        CloseHandle(g_clip_ready_evt);
+        g_clip_ready_evt = nullptr;
+      }
+
+      std::atomic<bool> bind_ok {false};
+      HANDLE srv_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      g_server_thread = std::thread([&]() {
+        try {
+          g_ioc = std::make_unique<asio::io_context>();
+          g_acceptor = std::make_unique<tcp::acceptor>(*g_ioc);
+          tcp::endpoint ep(tcp::v4(), kBridgePort);
+          g_acceptor->open(ep.protocol());
+          g_acceptor->set_option(asio::socket_base::reuse_address(true));
+          g_acceptor->bind(ep);
+          g_acceptor->listen();
+          bind_ok.store(true);
+          if (log_errors) {
+            BOOST_LOG(info) << "ApolloVibe native companion bridge listening on port " << kBridgePort;
+          }
+          if (srv_ready) SetEvent(srv_ready);
+          do_accept();
+          g_ioc->run();
+        } catch (const std::exception &e) {
+          if (log_errors) {
+            BOOST_LOG(warning) << "ApolloVibe native companion bridge error: " << e.what();
+          }
+          if (srv_ready) SetEvent(srv_ready);
+        }
+      });
+
+      if (srv_ready) {
+        WaitForSingleObject(srv_ready, 3000);
+        CloseHandle(srv_ready);
+      }
+      return bind_ok.load();
+    }
+
+    void stop_inprocess() {
+      if (!g_running.exchange(false)) return;
+      sync_sendto_shortcut(false);
+      if (g_acceptor) {
+        boost::system::error_code ec;
+        g_acceptor->close(ec);
+      }
+      if (g_ioc) g_ioc->stop();
+      if (g_server_thread.joinable()) g_server_thread.join();
+
+      if (g_clip_hwnd) {
+        PostMessageW(g_clip_hwnd, WM_APP_CLIP_STOP, 0, 0);
+      }
+      if (g_clip_sta_thread.joinable()) g_clip_sta_thread.join();
+
+      g_acceptor.reset();
+      g_ioc.reset();
+      if (g_gdiplus_token) {
+        Gdiplus::GdiplusShutdown(g_gdiplus_token);
+        g_gdiplus_token = 0;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Supervisor Loop (runs inside SYSTEM Sunshine.exe -> launches Medium-IL worker)
+    // -------------------------------------------------------------------------
+    void supervisor_loop() {
+      wchar_t exe_buf[MAX_PATH] = {};
+      if (!GetModuleFileNameW(nullptr, exe_buf, MAX_PATH)) return;
+      std::wstring work_dir = fs::path(exe_buf).parent_path().wstring();
+      DWORD self_pid = GetCurrentProcessId();
+      std::wstring stop_evt_name = L"Local\\ApolloVibeCompanionStop_" + std::to_wstring(self_pid);
+
+      int backoff_ms = 1000;
+
+      while (g_supervisor_running.load()) {
+        DWORD sid = WTSGetActiveConsoleSessionId();
+        if (sid == 0xFFFFFFFF) {
+          Sleep(1000);
+          continue;
+        }
+
+        HANDLE raw_tok = query_active_medium_user_token(sid);
+        if (!raw_tok) {
+          Sleep(1500);
+          continue;
+        }
+
+        HANDLE primary_tok = nullptr;
+        BOOL dup_ok = DuplicateTokenEx(
+          raw_tok,
+          MAXIMUM_ALLOWED,
+          nullptr,
+          SecurityImpersonation,
+          TokenPrimary,
+          &primary_tok
+        );
+        CloseHandle(raw_tok);
+        if (!dup_ok || !primary_tok) {
+          Sleep(1500);
+          continue;
+        }
+
+        LPVOID env_block = nullptr;
+        CreateEnvironmentBlock(&env_block, primary_tok, FALSE);
+
+        // Nested Job Object with KILL_ON_JOB_CLOSE so no orphan worker ever holds port 47998
+        HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+        if (hJob) {
+          JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli {};
+          jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+          SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+        }
+
+        HANDLE hStopEvt = CreateEventW(nullptr, TRUE, FALSE, stop_evt_name.c_str());
+
+        SIZE_T attr_size = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+        std::vector<uint8_t> attr_buf(attr_size);
+        LPPROC_THREAD_ATTRIBUTE_LIST attr_list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
+        bool has_attr_list = false;
+        if (attr_size > 0 && InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_size)) {
+          has_attr_list = true;
+          if (hJob) {
+            UpdateProcThreadAttribute(attr_list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &hJob, sizeof(hJob), nullptr, nullptr);
+          }
+        }
+
+        STARTUPINFOEXW si {};
+        si.StartupInfo.cb = sizeof(si);
+        si.StartupInfo.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
+        si.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+        si.StartupInfo.wShowWindow = SW_HIDE;
+        si.lpAttributeList = has_attr_list ? attr_list : nullptr;
+
+        std::wstring cmd = L"\"" + std::wstring(exe_buf) + L"\" --companion-worker --parent-pid " + std::to_wstring(self_pid);
+        DWORD flags = CREATE_NO_WINDOW | (has_attr_list ? EXTENDED_STARTUPINFO_PRESENT : 0) |
+                      (env_block ? CREATE_UNICODE_ENVIRONMENT : 0);
+
+        PROCESS_INFORMATION pi {};
+        BOOL ok = CreateProcessAsUserW(
+          primary_tok,
+          exe_buf,
+          cmd.data(),
+          nullptr,
+          nullptr,
+          FALSE,
+          flags,
+          env_block,
+          work_dir.c_str(),
+          reinterpret_cast<LPSTARTUPINFOW>(&si),
+          &pi
+        );
+        DWORD launch_err = ok ? 0 : GetLastError();
+
+        if (has_attr_list) DeleteProcThreadAttributeList(attr_list);
+        if (env_block) DestroyEnvironmentBlock(env_block);
+        CloseHandle(primary_tok);
+
+        if (!ok) {
+          BOOST_LOG(warning) << "Failed to launch ApolloVibe companion worker in session " << sid << " (err=" << launch_err << ")";
+          if (hStopEvt) CloseHandle(hStopEvt);
+          if (hJob) CloseHandle(hJob);
+          Sleep(backoff_ms);
+          backoff_ms = std::min(8000, backoff_ms * 2);
+          continue;
+        }
+
+        CloseHandle(pi.hThread);
+        auto t_start = std::chrono::steady_clock::now();
+        BOOST_LOG(info) << "Launched ApolloVibe native companion worker (PID " << pi.dwProcessId << ", session " << sid << ")";
+
+        bool session_changed = false;
+        while (g_supervisor_running.load()) {
+          DWORD wait_res = WaitForSingleObject(pi.hProcess, 500);
+          if (wait_res == WAIT_OBJECT_0) {
+            break;
+          }
+          if (WTSGetActiveConsoleSessionId() != sid) {
+            session_changed = true;
+            break;
+          }
+        }
+
+        if (!g_supervisor_running.load() || session_changed) {
+          if (hStopEvt) SetEvent(hStopEvt);
+          WaitForSingleObject(pi.hProcess, 2000);
+          CloseHandle(pi.hProcess);
+          if (hStopEvt) CloseHandle(hStopEvt);
+          if (hJob) CloseHandle(hJob);
+          backoff_ms = 1000;
+          continue;
+        }
+
+        DWORD exit_code = 0;
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+        CloseHandle(pi.hProcess);
+        if (hStopEvt) CloseHandle(hStopEvt);
+        if (hJob) CloseHandle(hJob);
+
+        auto alive_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_start).count();
+        if (alive_ms >= 15000) backoff_ms = 1000;
+        BOOST_LOG(warning) << "ApolloVibe companion worker exited unexpectedly (code=" << exit_code << ", alive=" << alive_ms << "ms); restarting in " << backoff_ms << "ms";
+        Sleep(backoff_ms);
+        backoff_ms = std::min(8000, backoff_ms * 2);
+      }
+    }
   }  // namespace
 
   int run_send_file_cli() {
@@ -1111,7 +1499,6 @@ namespace companion_bridge {
           << body;
       std::string raw = req.str();
       asio::write(sock, asio::buffer(raw));
-      // Wait for completion response so files finish streaming
       boost::system::error_code ec;
       char drain[512];
       while (sock.read_some(asio::buffer(drain), ec) > 0 && !ec) {}
@@ -1121,47 +1508,89 @@ namespace companion_bridge {
     }
   }
 
-  void start() {
-    if (g_running.exchange(true)) return;
-
-    Gdiplus::GdiplusStartupInput gdip_in;
-    Gdiplus::GdiplusStartup(&g_gdiplus_token, &gdip_in, nullptr);
-    g_cf_png = RegisterClipboardFormatW(L"PNG");
-
-    g_watcher_thread = std::thread(clipboard_watcher_loop);
-    g_server_thread = std::thread([]() {
-      try {
-        g_ioc = std::make_unique<asio::io_context>();
-        g_acceptor = std::make_unique<tcp::acceptor>(*g_ioc);
-        tcp::endpoint ep(tcp::v4(), kBridgePort);
-        g_acceptor->open(ep.protocol());
-        g_acceptor->set_option(asio::socket_base::reuse_address(true));
-        g_acceptor->bind(ep);
-        g_acceptor->listen();
-        BOOST_LOG(info) << "ApolloVibe native companion bridge listening on port " << kBridgePort;
-        do_accept();
-        g_ioc->run();
-      } catch (const std::exception &e) {
-        BOOST_LOG(warning) << "ApolloVibe native companion bridge error: " << e.what();
+  int run_worker_cli() {
+    DWORD parent_pid = 0;
+    int wargc = 0;
+    LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (wargv) {
+      for (int i = 2; i + 1 < wargc; ++i) {
+        if (wcscmp(wargv[i], L"--parent-pid") == 0) {
+          parent_pid = (DWORD) _wtoi(wargv[i + 1]);
+        }
       }
-    });
+      LocalFree(wargv);
+    }
+
+    // Single-instance mutex (wait briefly if an older worker is draining)
+    HANDLE hMutex = nullptr;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+      hMutex = CreateMutexW(nullptr, TRUE, L"Local\\ApolloVibeCompanionWorker");
+      if (hMutex && GetLastError() != ERROR_ALREADY_EXISTS) break;
+      if (hMutex) {
+        CloseHandle(hMutex);
+        hMutex = nullptr;
+      }
+      Sleep(100);
+    }
+    if (!hMutex) return 0;
+
+    if (!start_inprocess(false)) {
+      stop_inprocess();
+      ReleaseMutex(hMutex);
+      CloseHandle(hMutex);
+      return 3;
+    }
+
+    HANDLE wait_handles[2] = {};
+    DWORD wait_count = 0;
+    HANDLE hStopEvt = nullptr;
+    HANDLE hParent = nullptr;
+
+    if (parent_pid != 0) {
+      std::wstring stop_evt_name = L"Local\\ApolloVibeCompanionStop_" + std::to_wstring(parent_pid);
+      hStopEvt = OpenEventW(SYNCHRONIZE, FALSE, stop_evt_name.c_str());
+      if (hStopEvt) wait_handles[wait_count++] = hStopEvt;
+      hParent = OpenProcess(SYNCHRONIZE, FALSE, parent_pid);
+      if (hParent) wait_handles[wait_count++] = hParent;
+    }
+
+    while (g_running.load()) {
+      if (wait_count > 0) {
+        DWORD res = WaitForMultipleObjects(wait_count, wait_handles, FALSE, 500);
+        if (res >= WAIT_OBJECT_0 && res < WAIT_OBJECT_0 + wait_count) {
+          break;
+        }
+      } else {
+        Sleep(500);
+      }
+    }
+
+    if (hStopEvt) CloseHandle(hStopEvt);
+    if (hParent) CloseHandle(hParent);
+
+    stop_inprocess();
+    ReleaseMutex(hMutex);
+    CloseHandle(hMutex);
+    return 0;
+  }
+
+  void start() {
+    if (is_running_as_system_proc()) {
+      if (g_supervisor_running.exchange(true)) return;
+      g_supervisor_mode.store(true);
+      g_supervisor_thread = std::thread(supervisor_loop);
+    } else {
+      g_supervisor_mode.store(false);
+      start_inprocess(true);
+    }
   }
 
   void stop() {
-    if (!g_running.exchange(false)) return;
-    sync_sendto_shortcut(false);
-    if (g_acceptor) {
-      boost::system::error_code ec;
-      g_acceptor->close(ec);
-    }
-    if (g_ioc) g_ioc->stop();
-    if (g_server_thread.joinable()) g_server_thread.join();
-    if (g_watcher_thread.joinable()) g_watcher_thread.join();
-    g_acceptor.reset();
-    g_ioc.reset();
-    if (g_gdiplus_token) {
-      Gdiplus::GdiplusShutdown(g_gdiplus_token);
-      g_gdiplus_token = 0;
+    if (g_supervisor_mode.load()) {
+      if (!g_supervisor_running.exchange(false)) return;
+      if (g_supervisor_thread.joinable()) g_supervisor_thread.join();
+    } else {
+      stop_inprocess();
     }
   }
 
