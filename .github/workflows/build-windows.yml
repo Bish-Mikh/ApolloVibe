@@ -46,7 +46,11 @@ jobs:
 
       - name: Configure CMake
         run: |
-          cmake -B build -G Ninja -S . -DCMAKE_BUILD_TYPE=Release -DBUILD_DOCS=OFF -DBUILD_TESTS=OFF
+          NODE_BIN=$(which node)
+          NODE_DIR=$(dirname "$NODE_BIN")
+          NPM_CLI_PATH=$(cygpath -m "$NODE_DIR/node_modules/npm/bin/npm-cli.js")
+          echo "Using NODE_BIN=$NODE_BIN NPM_CLI=$NPM_CLI_PATH"
+          cmake -B build -G Ninja -S . -DCMAKE_BUILD_TYPE=Release -DBUILD_DOCS=OFF -DBUILD_TESTS=OFF -DNPM_CLI="$NPM_CLI_PATH" 
 
       - name: Build ApolloVibe
         run: |
