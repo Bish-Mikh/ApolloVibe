@@ -1,0 +1,1170 @@
+#ifdef _WIN32
+
+#include "companion_bridge.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <map>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <objidl.h>
+#include <shlobj.h>
+#include <shobjidl.h>
+#include <shellapi.h>
+#include <wtsapi32.h>
+#include <gdiplus.h>
+
+#include <boost/asio.hpp>
+#include <nlohmann/json.hpp>
+#include <openssl/sha.h>
+
+#include "logging.h"
+
+namespace companion_bridge {
+  namespace fs = std::filesystem;
+  namespace asio = boost::asio;
+  using tcp = asio::ip::tcp;
+
+  namespace {
+    constexpr uint16_t kBridgePort = 47998;
+    constexpr size_t kMaxClipboardBytes = 25 * 1024 * 1024;
+    constexpr size_t kStreamChunkBytes = 512 * 1024;
+    constexpr size_t kHistoryMax = 20;
+
+    std::atomic<bool> g_running {false};
+    std::thread g_server_thread;
+    std::thread g_watcher_thread;
+    std::unique_ptr<asio::io_context> g_ioc;
+    std::unique_ptr<tcp::acceptor> g_acceptor;
+    ULONG_PTR g_gdiplus_token = 0;
+
+    std::mutex g_clip_mtx;
+    std::mutex g_hist_mtx;
+    std::mutex g_client_mtx;
+
+    struct ClipItem {
+      uint64_t seq = 0;
+      std::string type;   // "text" or "image"
+      std::string text;
+      std::string base64;
+      std::string mime;
+      std::string hash;
+    };
+
+    std::deque<ClipItem> g_history;
+    uint64_t g_history_seq = 0;
+    DWORD g_last_os_seq = 0;
+    std::string g_last_remote_hash;
+    UINT g_cf_png = 0;
+
+    struct ActiveClient {
+      std::string ip;
+      uint16_t port = 47997;
+      std::string name;
+      int64_t ts = 0;
+      bool valid = false;
+    };
+    ActiveClient g_active_client;
+
+    // -------------------------------------------------------------------------
+    // String / Encoding / Hashing helpers
+    // -------------------------------------------------------------------------
+    std::string wide_to_utf8(const std::wstring &ws) {
+      if (ws.empty()) return {};
+      int sz = WideCharToMultiByte(CP_UTF8, 0, ws.data(), (int) ws.size(), nullptr, 0, nullptr, nullptr);
+      std::string out(sz, '\0');
+      WideCharToMultiByte(CP_UTF8, 0, ws.data(), (int) ws.size(), out.data(), sz, nullptr, nullptr);
+      return out;
+    }
+
+    std::wstring utf8_to_wide(const std::string &s) {
+      if (s.empty()) return {};
+      int sz = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int) s.size(), nullptr, 0);
+      std::wstring out(sz, L'\0');
+      MultiByteToWideChar(CP_UTF8, 0, s.data(), (int) s.size(), out.data(), sz);
+      return out;
+    }
+
+    std::string sha256_short(const void *data, size_t len) {
+      unsigned char digest[SHA256_DIGEST_LENGTH];
+      SHA256(reinterpret_cast<const unsigned char *>(data), len, digest);
+      std::ostringstream oss;
+      oss << std::hex << std::setfill('0');
+      for (int i = 0; i < 8; ++i) {
+        oss << std::setw(2) << (int) digest[i];
+      }
+      return oss.str();
+    }
+
+    static const char kB64Table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    std::string base64_encode(const uint8_t *data, size_t len) {
+      std::string out;
+      out.reserve(((len + 2) / 3) * 4);
+      for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = (uint32_t) data[i] << 16;
+        if (i + 1 < len) v |= (uint32_t) data[i + 1] << 8;
+        if (i + 2 < len) v |= (uint32_t) data[i + 2];
+        out.push_back(kB64Table[(v >> 18) & 0x3F]);
+        out.push_back(kB64Table[(v >> 12) & 0x3F]);
+        out.push_back(i + 1 < len ? kB64Table[(v >> 6) & 0x3F] : '=');
+        out.push_back(i + 2 < len ? kB64Table[v & 0x3F] : '=');
+      }
+      return out;
+    }
+
+    std::vector<uint8_t> base64_decode(const std::string &in) {
+      static int8_t dec[256];
+      static bool inited = false;
+      if (!inited) {
+        std::memset(dec, -1, sizeof(dec));
+        for (int i = 0; i < 64; ++i) dec[(uint8_t) kB64Table[i]] = (int8_t) i;
+        inited = true;
+      }
+      std::vector<uint8_t> out;
+      out.reserve((in.size() * 3) / 4);
+      uint32_t val = 0;
+      int valb = -8;
+      for (unsigned char c : in) {
+        int8_t d = dec[c];
+        if (d == -1) {
+          if (c == '=') break;
+          continue;
+        }
+        val = (val << 6) + d;
+        valb += 6;
+        if (valb >= 0) {
+          out.push_back((uint8_t) ((val >> valb) & 0xFF));
+          valb -= 8;
+        }
+      }
+      return out;
+    }
+
+    std::string url_decode(const std::string &s) {
+      std::string out;
+      out.reserve(s.size());
+      for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size()) {
+          char hex[3] = {s[i + 1], s[i + 2], 0};
+          char *end = nullptr;
+          long v = std::strtol(hex, &end, 16);
+          if (end == hex + 2) {
+            out.push_back((char) v);
+            i += 2;
+            continue;
+          }
+        } else if (s[i] == '+') {
+          out.push_back(' ');
+          continue;
+        }
+        out.push_back(s[i]);
+      }
+      return out;
+    }
+
+    std::string url_encode(const std::string &s) {
+      std::ostringstream oss;
+      oss << std::hex << std::uppercase << std::setfill('0');
+      for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+          oss << (char) c;
+        } else {
+          oss << '%' << std::setw(2) << (int) c;
+        }
+      }
+      return oss.str();
+    }
+
+    std::string to_lower_ascii(std::string s) {
+      for (char &c : s) {
+        if (c >= 'A' && c <= 'Z') c = (char) (c - 'A' + 'a');
+      }
+      return s;
+    }
+
+    // -------------------------------------------------------------------------
+    // Active Console User Known Folders (works under SYSTEM service & user mode)
+    // -------------------------------------------------------------------------
+    HANDLE get_active_user_token() {
+      DWORD sid = WTSGetActiveConsoleSessionId();
+      if (sid == 0xFFFFFFFF) return nullptr;
+      HANDLE tok = nullptr;
+      if (WTSQueryUserToken(sid, &tok)) {
+        return tok;
+      }
+      return nullptr;
+    }
+
+    fs::path get_user_known_folder(const KNOWNFOLDERID &rfid) {
+      HANDLE tok = get_active_user_token();
+      PWSTR wpath = nullptr;
+      HRESULT hr = SHGetKnownFolderPath(rfid, 0, tok, &wpath);
+      if (FAILED(hr) && tok != nullptr) {
+        hr = SHGetKnownFolderPath(rfid, 0, nullptr, &wpath);
+      }
+      if (tok) CloseHandle(tok);
+      fs::path res;
+      if (SUCCEEDED(hr) && wpath) {
+        res = fs::path(wpath);
+        CoTaskMemFree(wpath);
+      }
+      return res;
+    }
+
+    fs::path resolve_receive_dir(const std::string &dir_spec) {
+      std::string spec = dir_spec;
+      while (!spec.empty() && (spec.front() == ' ' || spec.front() == '"' || spec.front() == '\'')) spec.erase(spec.begin());
+      while (!spec.empty() && (spec.back() == ' ' || spec.back() == '"' || spec.back() == '\'')) spec.pop_back();
+      std::string low = to_lower_ascii(spec);
+
+      if (low.empty() || low == "desktop") {
+        auto p = get_user_known_folder(FOLDERID_Desktop);
+        if (!p.empty()) return p;
+      } else if (low == "downloads") {
+        auto p = get_user_known_folder(FOLDERID_Downloads);
+        if (!p.empty()) return p;
+      } else if (low == "documents") {
+        auto p = get_user_known_folder(FOLDERID_Documents);
+        if (!p.empty()) return p;
+      }
+
+      fs::path p(utf8_to_wide(spec));
+      if (!p.is_absolute()) {
+        auto home = get_user_known_folder(FOLDERID_Profile);
+        if (!home.empty()) p = home / p;
+      }
+      return p;
+    }
+
+    fs::path safe_unique_path(const std::string &raw_name, const std::string &dir_spec) {
+      fs::path base_dir = resolve_receive_dir(dir_spec);
+      std::error_code ec;
+      fs::create_directories(base_dir, ec);
+
+      std::string name = raw_name;
+      for (char &c : name) {
+        if (c == '\\') c = '/';
+      }
+      auto slash = name.rfind('/');
+      if (slash != std::string::npos) name = name.substr(slash + 1);
+      while (!name.empty() && name.front() == ' ') name.erase(name.begin());
+      while (!name.empty() && name.back() == ' ') name.pop_back();
+      if (name.empty() || name == "." || name == "..") {
+        name = "shared_" + std::to_string(std::time(nullptr)) + ".bin";
+      }
+      for (char &c : name) {
+        if (c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*') {
+          c = '_';
+        }
+      }
+
+      fs::path target = base_dir / fs::path(utf8_to_wide(name));
+      if (!fs::exists(target, ec)) return target;
+
+      std::wstring stem = target.stem().wstring();
+      std::wstring ext = target.extension().wstring();
+      for (int idx = 1; idx < 10000; ++idx) {
+        fs::path cand = base_dir / (stem + L" (" + std::to_wstring(idx) + L")" + ext);
+        if (!fs::exists(cand, ec)) return cand;
+      }
+      return target;
+    }
+
+    // -------------------------------------------------------------------------
+    // Dynamic SendTo Shortcut (Native COM IShellLinkW — zero PowerShell/Python)
+    // -------------------------------------------------------------------------
+    void sync_sendto_shortcut(bool enabled) {
+      fs::path sendto_dir = get_user_known_folder(FOLDERID_SendTo);
+      if (sendto_dir.empty()) return;
+      fs::path lnk_path = sendto_dir / L"Super-Artemis.lnk";
+
+      if (!enabled) {
+        std::error_code ec;
+        fs::remove(lnk_path, ec);
+        return;
+      }
+
+      wchar_t exe_buf[MAX_PATH] = {};
+      if (!GetModuleFileNameW(nullptr, exe_buf, MAX_PATH)) return;
+      std::wstring exe_path(exe_buf);
+      std::wstring work_dir = fs::path(exe_path).parent_path().wstring();
+
+      HRESULT hr_co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+      IShellLinkW *psl = nullptr;
+      if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void **) &psl))) {
+        psl->SetPath(exe_path.c_str());
+        psl->SetArguments(L"--send-file");
+        psl->SetWorkingDirectory(work_dir.c_str());
+        psl->SetDescription(L"Send to active Super-Artemis session");
+        psl->SetIconLocation(exe_path.c_str(), 0);
+        psl->SetShowCmd(SW_SHOWMINNOACTIVE);
+
+        IPersistFile *ppf = nullptr;
+        if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile, (void **) &ppf))) {
+          ppf->Save(lnk_path.c_str(), TRUE);
+          ppf->Release();
+        }
+        psl->Release();
+      }
+      if (SUCCEEDED(hr_co)) CoUninitialize();
+    }
+
+    // -------------------------------------------------------------------------
+    // Native GDI+ Image Encoding/Decoding (PNG <-> DIB + fast 1920px resize)
+    // -------------------------------------------------------------------------
+    bool get_encoder_clsid(const wchar_t *mime, CLSID *out_clsid) {
+      UINT num = 0, size = 0;
+      Gdiplus::GetImageEncodersSize(&num, &size);
+      if (size == 0) return false;
+      std::vector<uint8_t> buf(size);
+      auto *codecs = reinterpret_cast<Gdiplus::ImageCodecInfo *>(buf.data());
+      if (Gdiplus::GetImageEncoders(num, size, codecs) != Gdiplus::Ok) return false;
+      for (UINT i = 0; i < num; ++i) {
+        if (codecs[i].MimeType && wcscmp(codecs[i].MimeType, mime) == 0) {
+          *out_clsid = codecs[i].Clsid;
+          return true;
+        }
+      }
+      return false;
+    }
+
+    std::vector<uint8_t> encode_bitmap(Gdiplus::Bitmap *bmp, const wchar_t *mime) {
+      CLSID clsid {};
+      if (!get_encoder_clsid(mime, &clsid)) return {};
+      IStream *stream = nullptr;
+      if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) return {};
+      std::vector<uint8_t> out;
+      if (bmp->Save(stream, &clsid, nullptr) == Gdiplus::Ok) {
+        HGLOBAL hg = nullptr;
+        if (SUCCEEDED(GetHGlobalFromStream(stream, &hg)) && hg) {
+          SIZE_T sz = GlobalSize(hg);
+          void *ptr = GlobalLock(hg);
+          if (ptr && sz > 0) {
+            out.assign(reinterpret_cast<uint8_t *>(ptr), reinterpret_cast<uint8_t *>(ptr) + sz);
+          }
+          if (ptr) GlobalUnlock(hg);
+        }
+      }
+      stream->Release();
+      return out;
+    }
+
+    std::unique_ptr<Gdiplus::Bitmap> load_bitmap_from_bytes(const uint8_t *data, size_t len) {
+      HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, len);
+      if (!hg) return nullptr;
+      void *ptr = GlobalLock(hg);
+      if (!ptr) {
+        GlobalFree(hg);
+        return nullptr;
+      }
+      std::memcpy(ptr, data, len);
+      GlobalUnlock(hg);
+
+      IStream *stream = nullptr;
+      if (FAILED(CreateStreamOnHGlobal(hg, TRUE, &stream))) {
+        GlobalFree(hg);
+        return nullptr;
+      }
+      std::unique_ptr<Gdiplus::Bitmap> src(Gdiplus::Bitmap::FromStream(stream));
+      if (!src || src->GetLastStatus() != Gdiplus::Ok) {
+        stream->Release();
+        return nullptr;
+      }
+      // Clone into standalone pixel buffer so we can release IStream immediately
+      UINT w = src->GetWidth();
+      UINT h = src->GetHeight();
+      auto copy = std::make_unique<Gdiplus::Bitmap>(w, h, PixelFormat32bppARGB);
+      Gdiplus::Graphics g(copy.get());
+      g.DrawImage(src.get(), 0, 0, (int) w, (int) h);
+      src.reset();
+      stream->Release();
+      return copy;
+    }
+
+    std::unique_ptr<Gdiplus::Bitmap> resize_bitmap_fast(Gdiplus::Bitmap *src, UINT new_w, UINT new_h) {
+      auto dst = std::make_unique<Gdiplus::Bitmap>(new_w, new_h, PixelFormat32bppARGB);
+      Gdiplus::Graphics g(dst.get());
+      g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
+      g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+      g.DrawImage(src, 0, 0, (int) new_w, (int) new_h);
+      return dst;
+    }
+
+    std::vector<uint8_t> dib_to_png(const uint8_t *dib, size_t len) {
+      if (len < 40) return {};
+      uint32_t hdr_size = 0, compression = 0;
+      std::memcpy(&hdr_size, dib, 4);
+      std::memcpy(&compression, dib + 16, 4);
+      uint32_t pixel_offset = hdr_size + ((compression == 3 && hdr_size == 40) ? 12 : 0);
+
+      // Build 14-byte BITMAPFILEHEADER + DIB
+      std::vector<uint8_t> bmp_file(14 + len);
+      bmp_file[0] = 'B';
+      bmp_file[1] = 'M';
+      uint32_t file_size = (uint32_t) (14 + len);
+      uint32_t off_bits = 14 + pixel_offset;
+      std::memcpy(bmp_file.data() + 2, &file_size, 4);
+      std::memset(bmp_file.data() + 6, 0, 4);
+      std::memcpy(bmp_file.data() + 10, &off_bits, 4);
+      std::memcpy(bmp_file.data() + 14, dib, len);
+
+      auto bmp = load_bitmap_from_bytes(bmp_file.data(), bmp_file.size());
+      if (!bmp) return {};
+      return encode_bitmap(bmp.get(), L"image/png");
+    }
+
+    // -------------------------------------------------------------------------
+    // Windows Clipboard Read / Write (Win+V compatible PNG + CF_DIB)
+    // -------------------------------------------------------------------------
+    ClipItem read_windows_clipboard() {
+      ClipItem item;
+      item.type = "empty";
+      std::lock_guard<std::mutex> lk(g_clip_mtx);
+      if (!OpenClipboard(nullptr)) return item;
+
+      struct Guard { ~Guard() { CloseClipboard(); } } guard;
+
+      if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+        HANDLE h = GetClipboardData(CF_UNICODETEXT);
+        if (h) {
+          const wchar_t *ptr = reinterpret_cast<const wchar_t *>(GlobalLock(h));
+          if (ptr) {
+            std::wstring ws(ptr);
+            GlobalUnlock(h);
+            if (!ws.empty()) {
+              item.type = "text";
+              item.text = wide_to_utf8(ws);
+              item.hash = sha256_short(item.text.data(), item.text.size());
+              return item;
+            }
+          }
+        }
+      }
+
+      if (g_cf_png && IsClipboardFormatAvailable(g_cf_png)) {
+        HANDLE h = GetClipboardData(g_cf_png);
+        if (h) {
+          SIZE_T sz = GlobalSize(h);
+          const uint8_t *ptr = reinterpret_cast<const uint8_t *>(GlobalLock(h));
+          if (ptr && sz > 0 && sz <= kMaxClipboardBytes) {
+            std::vector<uint8_t> png(ptr, ptr + sz);
+            GlobalUnlock(h);
+            item.type = "image";
+            item.mime = "image/png";
+            item.hash = sha256_short(png.data(), png.size());
+            item.base64 = base64_encode(png.data(), png.size());
+            return item;
+          }
+          if (ptr) GlobalUnlock(h);
+        }
+      }
+
+      if (IsClipboardFormatAvailable(CF_DIB)) {
+        HANDLE h = GetClipboardData(CF_DIB);
+        if (h) {
+          SIZE_T sz = GlobalSize(h);
+          const uint8_t *ptr = reinterpret_cast<const uint8_t *>(GlobalLock(h));
+          if (ptr && sz > 40 && sz <= kMaxClipboardBytes * 2) {
+            std::vector<uint8_t> dib(ptr, ptr + sz);
+            GlobalUnlock(h);
+            auto png = dib_to_png(dib.data(), dib.size());
+            if (!png.empty()) {
+              item.type = "image";
+              item.mime = "image/png";
+              item.hash = sha256_short(png.data(), png.size());
+              item.base64 = base64_encode(png.data(), png.size());
+              return item;
+            }
+          } else if (ptr) {
+            GlobalUnlock(h);
+          }
+        }
+      }
+      return item;
+    }
+
+    bool write_windows_clipboard(const nlohmann::json &payload) {
+      std::string ctype = payload.value("type", "text");
+      std::lock_guard<std::mutex> lk(g_clip_mtx);
+      if (!OpenClipboard(nullptr)) return false;
+
+      bool ok = false;
+      EmptyClipboard();
+
+      if (ctype == "text") {
+        std::string text = payload.value("text", "");
+        // Normalize newlines to CRLF for Windows apps
+        std::string norm;
+        norm.reserve(text.size() + 16);
+        for (size_t i = 0; i < text.size(); ++i) {
+          if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n') {
+            norm += "\r\n";
+            ++i;
+          } else if (text[i] == '\n') {
+            norm += "\r\n";
+          } else {
+            norm.push_back(text[i]);
+          }
+        }
+        std::wstring ws = utf8_to_wide(norm);
+        size_t bytes = (ws.size() + 1) * sizeof(wchar_t);
+        HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (h) {
+          void *ptr = GlobalLock(h);
+          if (ptr) {
+            std::memcpy(ptr, ws.c_str(), bytes);
+            GlobalUnlock(h);
+            if (SetClipboardData(CF_UNICODETEXT, h)) {
+              ok = true;
+              g_last_remote_hash = sha256_short(norm.data(), norm.size());
+            } else {
+              GlobalFree(h);
+            }
+          } else {
+            GlobalFree(h);
+          }
+        }
+      } else if (ctype == "image") {
+        std::string b64 = payload.value("base64", "");
+        if (b64.empty()) b64 = payload.value("data", "");
+        if (!b64.empty()) {
+          auto raw_img = base64_decode(b64);
+          auto bmp = load_bitmap_from_bytes(raw_img.data(), raw_img.size());
+          if (bmp) {
+            UINT w = bmp->GetWidth();
+            UINT h = bmp->GetHeight();
+            UINT max_dim = std::max(w, h);
+            // Fast single-pass resize so Windows 11 Win+V (< 4 MB cap) records immediately
+            if (max_dim > 1920) {
+              double scale = 1920.0 / (double) max_dim;
+              bmp = resize_bitmap_fast(bmp.get(), std::max(1u, (UINT) (w * scale)), std::max(1u, (UINT) (h * scale)));
+            }
+            auto png_norm = encode_bitmap(bmp.get(), L"image/png");
+            while (png_norm.size() > 3400000 && bmp->GetWidth() > 800 && bmp->GetHeight() > 600) {
+              bmp = resize_bitmap_fast(bmp.get(), (UINT) (bmp->GetWidth() * 0.8), (UINT) (bmp->GetHeight() * 0.8));
+              png_norm = encode_bitmap(bmp.get(), L"image/png");
+            }
+            auto bmp_bytes = encode_bitmap(bmp.get(), L"image/bmp");
+
+            // Write CF_PNG first (preferred by Windows 11 Win+V)
+            if (g_cf_png && !png_norm.empty()) {
+              HGLOBAL hp = GlobalAlloc(GMEM_MOVEABLE, png_norm.size());
+              if (hp) {
+                void *pptr = GlobalLock(hp);
+                if (pptr) {
+                  std::memcpy(pptr, png_norm.data(), png_norm.size());
+                  GlobalUnlock(hp);
+                  if (SetClipboardData(g_cf_png, hp)) ok = true;
+                  else GlobalFree(hp);
+                } else {
+                  GlobalFree(hp);
+                }
+              }
+            }
+            // Write CF_DIB (BMP minus 14-byte BITMAPFILEHEADER) for legacy Win32 apps
+            if (bmp_bytes.size() > 14) {
+              size_t dib_len = bmp_bytes.size() - 14;
+              HGLOBAL hd = GlobalAlloc(GMEM_MOVEABLE, dib_len);
+              if (hd) {
+                void *dptr = GlobalLock(hd);
+                if (dptr) {
+                  std::memcpy(dptr, bmp_bytes.data() + 14, dib_len);
+                  GlobalUnlock(hd);
+                  if (SetClipboardData(CF_DIB, hd)) ok = true;
+                  else GlobalFree(hd);
+                } else {
+                  GlobalFree(hd);
+                }
+              }
+            }
+            if (ok && !png_norm.empty()) {
+              g_last_remote_hash = sha256_short(png_norm.data(), png_norm.size());
+            }
+          }
+        }
+      }
+
+      CloseClipboard();
+      // Update last OS seq AFTER CloseClipboard() so watcher never echoes remote writes back
+      g_last_os_seq = GetClipboardSequenceNumber();
+      return ok;
+    }
+
+    void clipboard_watcher_loop() {
+      g_last_os_seq = GetClipboardSequenceNumber();
+      while (g_running.load()) {
+        DWORD cur_seq = GetClipboardSequenceNumber();
+        if (cur_seq != g_last_os_seq) {
+          g_last_os_seq = cur_seq;
+          ClipItem item = read_windows_clipboard();
+          if ((item.type == "text" || item.type == "image") && !item.hash.empty() && item.hash != g_last_remote_hash) {
+            std::lock_guard<std::mutex> lk(g_hist_mtx);
+            if (g_history.empty() || g_history.back().hash != item.hash) {
+              item.seq = ++g_history_seq;
+              if (g_history.size() >= kHistoryMax) g_history.pop_front();
+              g_history.push_back(std::move(item));
+            }
+          }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Outbound File Streaming (PC -> Active Super-Artemis Client)
+    // -------------------------------------------------------------------------
+    bool stream_file_to_client(const ActiveClient &client, const fs::path &filepath) {
+      std::error_code ec;
+      if (!fs::is_regular_file(filepath, ec)) return false;
+      uint64_t file_size = fs::file_size(filepath, ec);
+      if (ec) return false;
+
+      std::string fname = wide_to_utf8(filepath.filename().wstring());
+      std::string encoded_name = url_encode(fname);
+
+      asio::io_context ioc;
+      tcp::socket sock(ioc);
+      tcp::resolver resolver(ioc);
+      boost::system::error_code bec;
+      auto endpoints = resolver.resolve(client.ip, std::to_string(client.port), bec);
+      if (bec) return false;
+      asio::connect(sock, endpoints, bec);
+      if (bec) return false;
+      sock.set_option(tcp::no_delay(true), bec);
+
+      std::ostringstream req;
+      req << "PUT /receive-file?name=" << encoded_name << " HTTP/1.1\r\n"
+          << "Host: " << client.ip << ":" << client.port << "\r\n"
+          << "Content-Type: application/octet-stream\r\n"
+          << "Content-Length: " << file_size << "\r\n"
+          << "Connection: close\r\n\r\n";
+      std::string hdr = req.str();
+      asio::write(sock, asio::buffer(hdr), bec);
+      if (bec) return false;
+
+      std::ifstream ifs(filepath, std::ios::binary);
+      if (!ifs) return false;
+      std::vector<char> buf(kStreamChunkBytes);
+      while (ifs) {
+        ifs.read(buf.data(), (std::streamsize) buf.size());
+        std::streamsize got = ifs.gcount();
+        if (got > 0) {
+          asio::write(sock, asio::buffer(buf.data(), (size_t) got), bec);
+          if (bec) return false;
+        }
+      }
+
+      // Read HTTP status line
+      asio::streambuf resp_buf;
+      asio::read_until(sock, resp_buf, "\r\n", bec);
+      if (bec) return false;
+      std::istream is(&resp_buf);
+      std::string status_line;
+      std::getline(is, status_line);
+      return status_line.find(" 200 ") != std::string::npos;
+    }
+
+    // -------------------------------------------------------------------------
+    // Lightweight Streaming HTTP/1.1 Request Handler (supports unlimited GB!)
+    // -------------------------------------------------------------------------
+    void send_json_response(tcp::socket &sock, int code, const nlohmann::json &j) {
+      std::string body = j.dump();
+      const char *reason = (code == 200) ? "OK" : (code == 400) ? "Bad Request" : (code == 404) ? "Not Found" : (code == 413) ? "Payload Too Large" : "Internal Server Error";
+      std::ostringstream oss;
+      oss << "HTTP/1.1 " << code << " " << reason << "\r\n"
+          << "Content-Type: application/json; charset=utf-8\r\n"
+          << "Content-Length: " << body.size() << "\r\n"
+          << "Connection: close\r\n\r\n"
+          << body;
+      std::string raw = oss.str();
+      boost::system::error_code ec;
+      asio::write(sock, asio::buffer(raw), ec);
+    }
+
+    std::string get_query_param(const std::string &query, const std::string &key) {
+      size_t pos = 0;
+      while (pos < query.size()) {
+        size_t amp = query.find('&', pos);
+        std::string pair = (amp == std::string::npos) ? query.substr(pos) : query.substr(pos, amp - pos);
+        size_t eq = pair.find('=');
+        if (eq != std::string::npos && pair.substr(0, eq) == key) {
+          return url_decode(pair.substr(eq + 1));
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+      }
+      return {};
+    }
+
+    void handle_connection(std::shared_ptr<tcp::socket> sock_ptr) {
+      tcp::socket &sock = *sock_ptr;
+      boost::system::error_code ec;
+      sock.set_option(tcp::no_delay(true), ec);
+
+      asio::streambuf sbuf;
+      asio::read_until(sock, sbuf, "\r\n\r\n", ec);
+      if (ec) return;
+
+      std::istream is(&sbuf);
+      std::string req_line;
+      if (!std::getline(is, req_line)) return;
+      if (!req_line.empty() && req_line.back() == '\r') req_line.pop_back();
+
+      std::istringstream rl(req_line);
+      std::string method, target, http_ver;
+      rl >> method >> target >> http_ver;
+
+      std::string path = target;
+      std::string query;
+      auto qpos = target.find('?');
+      if (qpos != std::string::npos) {
+        path = target.substr(0, qpos);
+        query = target.substr(qpos + 1);
+      }
+
+      std::map<std::string, std::string> headers;
+      std::string hline;
+      while (std::getline(is, hline)) {
+        if (!hline.empty() && hline.back() == '\r') hline.pop_back();
+        if (hline.empty()) break;
+        auto colon = hline.find(':');
+        if (colon != std::string::npos) {
+          std::string k = to_lower_ascii(hline.substr(0, colon));
+          std::string v = hline.substr(colon + 1);
+          while (!v.empty() && v.front() == ' ') v.erase(v.begin());
+          headers[k] = v;
+        }
+      }
+
+      auto read_exact_body = [&](size_t max_len, std::string &out) -> bool {
+        auto it = headers.find("content-length");
+        if (it == headers.end()) return true;
+        uint64_t clen = std::strtoull(it->second.c_str(), nullptr, 10);
+        if (clen > max_len) return false;
+        out.resize((size_t) clen);
+        size_t copied = 0;
+        if (sbuf.size() > 0) {
+          size_t take = std::min((size_t) clen, sbuf.size());
+          is.read(out.data(), (std::streamsize) take);
+          copied = take;
+        }
+        while (copied < clen) {
+          size_t n = sock.read_some(asio::buffer(out.data() + copied, (size_t) clen - copied), ec);
+          if (ec || n == 0) return false;
+          copied += n;
+        }
+        return true;
+      };
+
+      // ---- GET /health ----
+      if (method == "GET" && path == "/health") {
+        uint64_t seq = 0;
+        {
+          std::lock_guard<std::mutex> lk(g_hist_mtx);
+          seq = g_history_seq;
+        }
+        send_json_response(sock, 200, {
+          {"ok", true},
+          {"version", 4},
+          {"engine", "apollovibe-native"},
+          {"features", {"text", "image", "history", "file-share"}},
+          {"seq", seq}
+        });
+        return;
+      }
+
+      // ---- GET /active-client ----
+      if (method == "GET" && path == "/active-client") {
+        std::lock_guard<std::mutex> lk(g_client_mtx);
+        if (g_active_client.valid) {
+          send_json_response(sock, 200, {
+            {"ip", g_active_client.ip},
+            {"port", g_active_client.port},
+            {"name", g_active_client.name},
+            {"ts", g_active_client.ts}
+          });
+        } else {
+          send_json_response(sock, 200, nlohmann::json::object());
+        }
+        return;
+      }
+
+      // ---- GET /clipboard ----
+      if (method == "GET" && path == "/clipboard") {
+        std::string since_str = get_query_param(query, "since");
+        if (!since_str.empty()) {
+          uint64_t since = std::strtoull(since_str.c_str(), nullptr, 10);
+          nlohmann::json items = nlohmann::json::array();
+          uint64_t cur_seq = 0;
+          {
+            std::lock_guard<std::mutex> lk(g_hist_mtx);
+            cur_seq = g_history_seq;
+            for (const auto &it : g_history) {
+              if (it.seq > since) {
+                nlohmann::json entry = {{"seq", it.seq}, {"type", it.type}, {"hash", it.hash}};
+                if (it.type == "text") entry["text"] = it.text;
+                else {
+                  entry["mime"] = it.mime;
+                  entry["base64"] = it.base64;
+                }
+                items.push_back(std::move(entry));
+              }
+            }
+          }
+          send_json_response(sock, 200, {{"seq", cur_seq}, {"items", items}});
+        } else {
+          ClipItem item = read_windows_clipboard();
+          uint64_t cur_seq = 0;
+          {
+            std::lock_guard<std::mutex> lk(g_hist_mtx);
+            cur_seq = g_history_seq;
+          }
+          nlohmann::json res = {{"type", item.type}, {"seq", cur_seq}};
+          if (item.type == "text") {
+            res["text"] = item.text;
+            res["hash"] = item.hash;
+          } else if (item.type == "image") {
+            res["mime"] = item.mime;
+            res["base64"] = item.base64;
+            res["hash"] = item.hash;
+          }
+          send_json_response(sock, 200, res);
+        }
+        return;
+      }
+
+      // ---- POST /clipboard ----
+      if (method == "POST" && path == "/clipboard") {
+        std::string body;
+        if (!read_exact_body(kMaxClipboardBytes, body) || body.empty()) {
+          send_json_response(sock, 413, {{"error", "invalid payload size"}});
+          return;
+        }
+        try {
+          auto j = nlohmann::json::parse(body);
+          bool ok = write_windows_clipboard(j);
+          uint64_t cur_seq = 0;
+          {
+            std::lock_guard<std::mutex> lk(g_hist_mtx);
+            cur_seq = g_history_seq;
+          }
+          send_json_response(sock, ok ? 200 : 500, {{"ok", ok}, {"seq", cur_seq}});
+        } catch (const std::exception &e) {
+          send_json_response(sock, 400, {{"error", e.what()}});
+        }
+        return;
+      }
+
+      // ---- POST /register-client ----
+      if (method == "POST" && path == "/register-client") {
+        std::string body;
+        if (!read_exact_body(65536, body)) {
+          send_json_response(sock, 400, {{"ok", false}});
+          return;
+        }
+        try {
+          auto j = body.empty() ? nlohmann::json::object() : nlohmann::json::parse(body);
+          std::string peer_ip = sock.remote_endpoint(ec).address().to_string();
+          std::string ip = j.value("ip", "");
+          if (ip.empty()) ip = peer_ip;
+          uint16_t port = (uint16_t) j.value("port", 47997);
+          std::string name = j.value("name", ip);
+          bool allow_send = j.value("allowSendToClient", j.value("allow_send_to_client", true));
+
+          {
+            std::lock_guard<std::mutex> lk(g_client_mtx);
+            g_active_client = {ip, port, name, (int64_t) std::time(nullptr), true};
+          }
+          sync_sendto_shortcut(allow_send);
+          send_json_response(sock, 200, {
+            {"ok", true},
+            {"client", {{"ip", ip}, {"port", port}, {"name", name}}}
+          });
+        } catch (const std::exception &e) {
+          send_json_response(sock, 400, {{"ok", false}, {"error", e.what()}});
+        }
+        return;
+      }
+
+      // ---- POST /unregister-client ----
+      if (method == "POST" && path == "/unregister-client") {
+        {
+          std::lock_guard<std::mutex> lk(g_client_mtx);
+          g_active_client = {};
+        }
+        sync_sendto_shortcut(false);
+        send_json_response(sock, 200, {{"ok", true}});
+        return;
+      }
+
+      // ---- POST /send-to-client (local loopback from sunshine.exe --send-file) ----
+      if (method == "POST" && path == "/send-to-client") {
+        std::string peer_ip = sock.remote_endpoint(ec).address().to_string();
+        if (peer_ip != "127.0.0.1" && peer_ip != "::1") {
+          send_json_response(sock, 403, {{"ok", false}, {"error", "loopback only"}});
+          return;
+        }
+        std::string body;
+        if (!read_exact_body(1024 * 1024, body)) {
+          send_json_response(sock, 400, {{"ok", false}});
+          return;
+        }
+        ActiveClient client;
+        {
+          std::lock_guard<std::mutex> lk(g_client_mtx);
+          client = g_active_client;
+        }
+        if (!client.valid) {
+          send_json_response(sock, 404, {{"ok", false}, {"error", "no active client"}});
+          return;
+        }
+        try {
+          auto j = nlohmann::json::parse(body);
+          int sent = 0;
+          for (const auto &fp_val : j.value("files", nlohmann::json::array())) {
+            fs::path fp(utf8_to_wide(fp_val.get<std::string>()));
+            if (stream_file_to_client(client, fp)) ++sent;
+          }
+          send_json_response(sock, 200, {{"ok", sent > 0}, {"sent", sent}});
+        } catch (const std::exception &e) {
+          send_json_response(sock, 400, {{"ok", false}, {"error", e.what()}});
+        }
+        return;
+      }
+
+      // ---- PUT/POST /upload-file (streaming unlimited GB) ----
+      if ((method == "PUT" || method == "POST") && path == "/upload-file") {
+        std::string raw_name = get_query_param(query, "name");
+        if (raw_name.empty()) {
+          auto it = headers.find("x-file-name");
+          if (it != headers.end()) raw_name = url_decode(it->second);
+          else raw_name = "shared_file.bin";
+        }
+        std::string dir_spec = get_query_param(query, "dir");
+        if (dir_spec.empty()) {
+          auto it = headers.find("x-receive-dir");
+          if (it != headers.end()) dir_spec = url_decode(it->second);
+          else dir_spec = "Desktop";
+        }
+
+        fs::path target = safe_unique_path(raw_name, dir_spec);
+        fs::path tmp = target;
+        tmp += L".part";
+
+        auto t0 = std::chrono::steady_clock::now();
+        uint64_t total_written = 0;
+        bool ok = true;
+
+        try {
+          std::ofstream ofs(tmp, std::ios::binary);
+          if (!ofs) throw std::runtime_error("cannot open output file");
+          std::vector<char> buf(kStreamChunkBytes);
+
+          bool is_chunked = false;
+          auto te_it = headers.find("transfer-encoding");
+          if (te_it != headers.end() && to_lower_ascii(te_it->second).find("chunked") != std::string::npos) {
+            is_chunked = true;
+          }
+
+          auto read_more = [&](char *dst, size_t want) -> size_t {
+            if (sbuf.size() > 0) {
+              size_t take = std::min(want, sbuf.size());
+              is.read(dst, (std::streamsize) take);
+              return take;
+            }
+            size_t n = sock.read_some(asio::buffer(dst, want), ec);
+            return ec ? 0 : n;
+          };
+
+          if (is_chunked) {
+            while (true) {
+              if (sbuf.size() == 0) {
+                asio::read_until(sock, sbuf, "\r\n", ec);
+                if (ec) { ok = false; break; }
+              }
+              std::string sz_line;
+              std::getline(is, sz_line);
+              if (!sz_line.empty() && sz_line.back() == '\r') sz_line.pop_back();
+              auto semi = sz_line.find(';');
+              if (semi != std::string::npos) sz_line.resize(semi);
+              if (sz_line.empty()) continue;
+              uint64_t chunk_sz = std::strtoull(sz_line.c_str(), nullptr, 16);
+              if (chunk_sz == 0) break;
+              uint64_t rem = chunk_sz;
+              while (rem > 0) {
+                size_t got = read_more(buf.data(), (size_t) std::min<uint64_t>(buf.size(), rem));
+                if (got == 0) { ok = false; break; }
+                ofs.write(buf.data(), (std::streamsize) got);
+                total_written += got;
+                rem -= got;
+              }
+              if (!ok) break;
+              // consume trailing \r\n
+              char crlf[2];
+              size_t need = 2;
+              while (need > 0) {
+                size_t got = read_more(crlf, need);
+                if (got == 0) break;
+                need -= got;
+              }
+            }
+          } else {
+            uint64_t clen = 0;
+            auto cl_it = headers.find("content-length");
+            if (cl_it != headers.end()) clen = std::strtoull(cl_it->second.c_str(), nullptr, 10);
+            uint64_t rem = clen;
+            while (rem > 0) {
+              size_t got = read_more(buf.data(), (size_t) std::min<uint64_t>(buf.size(), rem));
+              if (got == 0) { ok = false; break; }
+              ofs.write(buf.data(), (std::streamsize) got);
+              total_written += got;
+              rem -= got;
+            }
+          }
+          ofs.close();
+
+          if (ok) {
+            std::error_code rec;
+            fs::rename(tmp, target, rec);
+            if (rec) {
+              fs::remove(tmp, rec);
+              throw std::runtime_error("failed to finalize file");
+            }
+            double elapsed = std::max(0.001, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            double mbps = std::round(((double) total_written / (1024.0 * 1024.0)) / elapsed * 10.0) / 10.0;
+            send_json_response(sock, 200, {
+              {"ok", true},
+              {"name", wide_to_utf8(target.filename().wstring())},
+              {"path", wide_to_utf8(target.wstring())},
+              {"bytes", total_written},
+              {"mbps", mbps}
+            });
+          } else {
+            std::error_code rec;
+            fs::remove(tmp, rec);
+            send_json_response(sock, 500, {{"ok", false}, {"error", "incomplete upload"}});
+          }
+        } catch (const std::exception &e) {
+          std::error_code rec;
+          fs::remove(tmp, rec);
+          send_json_response(sock, 500, {{"ok", false}, {"error", e.what()}});
+        }
+        return;
+      }
+
+      send_json_response(sock, 404, {{"error", "not found"}});
+    }
+
+    void do_accept() {
+      if (!g_running.load() || !g_acceptor) return;
+      auto sock = std::make_shared<tcp::socket>(*g_ioc);
+      g_acceptor->async_accept(*sock, [sock](const boost::system::error_code &ec) {
+        if (!ec && g_running.load()) {
+          std::thread([sock]() { handle_connection(sock); }).detach();
+        }
+        if (g_running.load()) do_accept();
+      });
+    }
+  }  // namespace
+
+  int run_send_file_cli() {
+    int wargc = 0;
+    LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
+    if (!wargv) return 1;
+
+    nlohmann::json files = nlohmann::json::array();
+    for (int i = 2; i < wargc; ++i) {
+      files.push_back(wide_to_utf8(wargv[i]));
+    }
+    LocalFree(wargv);
+    if (files.empty()) return 0;
+
+    std::string body = nlohmann::json {{"files", files}}.dump();
+    try {
+      asio::io_context ioc;
+      tcp::socket sock(ioc);
+      sock.connect(tcp::endpoint(asio::ip::make_address("127.0.0.1"), kBridgePort));
+      std::ostringstream req;
+      req << "POST /send-to-client HTTP/1.1\r\n"
+          << "Host: 127.0.0.1:" << kBridgePort << "\r\n"
+          << "Content-Type: application/json\r\n"
+          << "Content-Length: " << body.size() << "\r\n"
+          << "Connection: close\r\n\r\n"
+          << body;
+      std::string raw = req.str();
+      asio::write(sock, asio::buffer(raw));
+      // Wait for completion response so files finish streaming
+      boost::system::error_code ec;
+      char drain[512];
+      while (sock.read_some(asio::buffer(drain), ec) > 0 && !ec) {}
+      return 0;
+    } catch (...) {
+      return 1;
+    }
+  }
+
+  void start() {
+    if (g_running.exchange(true)) return;
+
+    Gdiplus::GdiplusStartupInput gdip_in;
+    Gdiplus::GdiplusStartup(&g_gdiplus_token, &gdip_in, nullptr);
+    g_cf_png = RegisterClipboardFormatW(L"PNG");
+
+    g_watcher_thread = std::thread(clipboard_watcher_loop);
+    g_server_thread = std::thread([]() {
+      try {
+        g_ioc = std::make_unique<asio::io_context>();
+        g_acceptor = std::make_unique<tcp::acceptor>(*g_ioc);
+        tcp::endpoint ep(tcp::v4(), kBridgePort);
+        g_acceptor->open(ep.protocol());
+        g_acceptor->set_option(asio::socket_base::reuse_address(true));
+        g_acceptor->bind(ep);
+        g_acceptor->listen();
+        BOOST_LOG(info) << "ApolloVibe native companion bridge listening on port " << kBridgePort;
+        do_accept();
+        g_ioc->run();
+      } catch (const std::exception &e) {
+        BOOST_LOG(warning) << "ApolloVibe native companion bridge error: " << e.what();
+      }
+    });
+  }
+
+  void stop() {
+    if (!g_running.exchange(false)) return;
+    sync_sendto_shortcut(false);
+    if (g_acceptor) {
+      boost::system::error_code ec;
+      g_acceptor->close(ec);
+    }
+    if (g_ioc) g_ioc->stop();
+    if (g_server_thread.joinable()) g_server_thread.join();
+    if (g_watcher_thread.joinable()) g_watcher_thread.join();
+    g_acceptor.reset();
+    g_ioc.reset();
+    if (g_gdiplus_token) {
+      Gdiplus::GdiplusShutdown(g_gdiplus_token);
+      g_gdiplus_token = 0;
+    }
+  }
+
+}  // namespace companion_bridge
+
+#endif  // _WIN32

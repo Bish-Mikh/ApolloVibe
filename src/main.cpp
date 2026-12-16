@@ -11,6 +11,7 @@
 
 // local includes
 #include "confighttp.h"
+#include "companion_bridge.h"
 #include "display_device.h"
 #include "entry_handler.h"
 #include "globals.h"
@@ -196,6 +197,11 @@ void mainThreadLoop(const std::shared_ptr<safe::event_t<bool>> &shutdown_event) 
 }
 
 int main(int argc, char *argv[]) {
+#ifdef _WIN32
+  if (argc >= 2 && std::string_view(argv[1]) == "--send-file") {
+    return companion_bridge::run_send_file_cli();
+  }
+#endif
   lifetime::argv = argv;
 
   task_pool_util::TaskPool::task_id_t force_shutdown = nullptr;
@@ -517,6 +523,9 @@ int main(int argc, char *argv[]) {
   std::thread httpThread {nvhttp::start};
   std::thread configThread {confighttp::start};
   std::thread rtspThread {rtsp_stream::start};
+
+  companion_bridge::start();
+  auto companion_deinit_guard = util::fail_guard([]() { companion_bridge::stop(); });
 
 #ifdef _WIN32
   // If we're using the default port and GameStream is enabled, warn the user

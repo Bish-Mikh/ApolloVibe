@@ -80,6 +80,8 @@ set(PLATFORM_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/remote_usb/usb_control_pipe.h"
         "${CMAKE_SOURCE_DIR}/src/remote_usb/usb_tunnel_manager.cpp"
         "${CMAKE_SOURCE_DIR}/src/remote_usb/usb_tunnel_manager.h"
+        "${CMAKE_SOURCE_DIR}/src/companion_bridge.cpp"
+        "${CMAKE_SOURCE_DIR}/src/companion_bridge.h"
         "${CMAKE_SOURCE_DIR}/third-party/sudovda/sudovda-ioctl.h"
         "${CMAKE_SOURCE_DIR}/third-party/sudovda/sudovda.h"
         "${CMAKE_SOURCE_DIR}/third-party/ViGEmClient/src/ViGEmClient.cpp"
@@ -107,7 +109,11 @@ list(PREPEND PLATFORM_LIBRARIES
         libwinpthread.a
         minhook::minhook
         ntdll
+        gdiplus
         ole32
+        shell32
+        uuid
+        wtsapi32
         setupapi
         shlwapi
         synchronization.lib
