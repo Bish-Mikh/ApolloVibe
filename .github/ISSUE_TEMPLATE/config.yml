@@ -1,0 +1,12 @@
+blank_issues_enabled: true
+contact_links:
+  - name: MultiSeat — seat provisioning, seats, RDP sessions
+    url: https://github.com/vibesoftwarecoder/MultiSeat/issues
+    about: >
+      A seat that will not provision, goes green and then nothing, or input and audio isolation
+      between seats. Most reports that look like an ApolloVibe fault start here.
+  - name: MoonlightVibe — the client
+    url: https://github.com/vibesoftwarecoder/MoonlightVibe/issues
+    about: >
+      Decoding, seat discovery, gamepad or microphone passthrough on the client side rather than
+      the host.
