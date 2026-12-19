@@ -1173,6 +1173,44 @@ namespace nvhttp {
 
   }
 
+  namespace {
+    std::mutex usb_app_session_clients_mutex;
+    std::set<std::string> usb_app_session_clients;
+
+    void usb_forwarding_record_app_client(const std::string &uuid) {
+      if (uuid.empty()) {
+        return;
+      }
+      const std::lock_guard lock {usb_app_session_clients_mutex};
+      usb_app_session_clients.insert(uuid);
+    }
+
+    void usb_forwarding_forget_app_client(const std::string &uuid) {
+      const std::lock_guard lock {usb_app_session_clients_mutex};
+      usb_app_session_clients.erase(uuid);
+    }
+
+    void usb_forwarding_revoke_all_app_clients() {
+      std::set<std::string> clients;
+      {
+        const std::lock_guard lock {usb_app_session_clients_mutex};
+        clients.swap(usb_app_session_clients);
+      }
+      for (const auto &uuid : clients) {
+        usb_forwarding_revoke_client(uuid);
+      }
+    }
+
+    bool client_has_active_app_session(const std::string &uuid) {
+      if (proc::proc.running() == 0) {
+        const std::lock_guard lock {usb_app_session_clients_mutex};
+        usb_app_session_clients.clear();
+        return false;
+      }
+      const std::lock_guard lock {usb_app_session_clients_mutex};
+      return usb_app_session_clients.count(uuid) > 0;
+    }
+  }  // namespace
   void launch(bool &host_audio, resp_https_t response, req_https_t request) {
     print_req<SunshineHTTPS>(request);
 
@@ -1241,6 +1279,7 @@ namespace nvhttp {
       // Special handling for the "terminate" app
       if (is_terminate) {
         proc::proc.terminate();
+        usb_forwarding_revoke_all_app_clients();
 
         tree.put("root.resume", 0);
         tree.put("root.<xmlattr>.status_code", 410);
@@ -1371,6 +1410,7 @@ namespace nvhttp {
     );
     tree.put("root.gamesession", 1);
 
+    usb_forwarding_record_app_client(named_cert_p->uuid);
     rtsp_stream::launch_session_raise(launch_session);
   }
 
@@ -1478,6 +1518,7 @@ namespace nvhttp {
     );
     tree.put("root.resume", 1);
 
+    usb_forwarding_record_app_client(named_cert_p->uuid);
     rtsp_stream::launch_session_raise(launch_session);
 
 #if defined SUNSHINE_TRAY && SUNSHINE_TRAY >= 1
@@ -1516,6 +1557,8 @@ namespace nvhttp {
     if (proc::proc.running() > 0) {
       proc::proc.terminate();
     }
+
+    usb_forwarding_revoke_all_app_clients();
 
     // The config needs to be reverted regardless of whether "proc::proc.terminate()" was called or not.
     display_device::revert_configuration();
@@ -1776,6 +1819,10 @@ namespace nvhttp {
       return std::find(connected_uuids.begin(), connected_uuids.end(), uuid) != connected_uuids.end();
     }
 
+    bool client_has_active_usb_session(const std::string &uuid) {
+      return client_has_active_session(uuid) || client_has_active_app_session(uuid);
+    }
+
     // Written under the tunnel manager lock; read by HTTPS handlers.
     // The tunnel is on (as the host owner or the control pipe last set it), and listening on this port.
     std::atomic<bool> usb_runtime_enabled {false};
@@ -1791,7 +1838,7 @@ namespace nvhttp {
 
     auto inputs = usb_forwarding_inputs_for_client(usb_tunnel_running.load(), named_cert_p->perm, named_cert_p->uuid, false);
     inputs.enabled = usb_runtime_enabled.load();
-    inputs.has_active_stream = inputs.require_stream && client_has_active_session(named_cert_p->uuid);
+    inputs.has_active_stream = inputs.require_stream && client_has_active_usb_session(named_cert_p->uuid);
 
     const auto state = usb_forwarding_decide(inputs);
     // Only read the token when it is going to be sent.
@@ -1847,7 +1894,7 @@ namespace nvhttp {
       }
 
       const bool require_stream = config::nvhttp.usb_forwarding_require_stream;
-      return {usb_forwarding_client_authorization(perm, require_stream, require_stream && client_has_active_session(uuid), uuid), uuid};
+      return {usb_forwarding_client_authorization(perm, require_stream, require_stream && client_has_active_usb_session(uuid), uuid), uuid};
     }
 
     /** The real tunnel service, behind the interface the manager and its tests use. */
@@ -2372,6 +2419,7 @@ namespace nvhttp {
   erase_all_clients() {
     // Every client is going away: cut all their USB forwards first.
     for (const auto &named_cert_p : client_root.named_devices) {
+      usb_forwarding_forget_app_client(named_cert_p->uuid);
       usb_forwarding_revoke_client(named_cert_p->uuid);
     }
     client_t client;
@@ -2472,6 +2520,7 @@ namespace nvhttp {
     load_state();
 
     if (removed) {
+      usb_forwarding_forget_app_client(std::string {uuid});
       usb_forwarding_revoke_client(std::string {uuid});
       auto session = rtsp_stream::find_session(uuid);
       if (session) {
