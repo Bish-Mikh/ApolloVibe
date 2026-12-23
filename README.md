@@ -1,133 +1,55 @@
-# ApolloVibe
+<div align="center">
+  <h1>ApolloVibe (Native Companion Bridge Edition)</h1>
+  <p><strong>Windows game &amp; desktop streaming host built on <a href="https://github.com/vibesoftwarecoder/ApolloVibe">vibesoftwarecoder/ApolloVibe</a> (<code>v2026.6.1-ms8</code>) — featuring a 100% native C++ Companion Bridge inside <code>sunshine.exe</code> for 2-way live clipboard (text + images), unlimited file sharing, granular Web UI permissions, and low-latency USB/IP forwarding.</strong></p>
 
-> ## About this fork — ApolloVibe
->
-> **ApolloVibe** is our fork of [Apollo](https://github.com/ClassicOldSong/Apollo) by
-> ClassicOldSong, which is itself a Sunshine fork. It is built and released here, and installed to
-> `C:\Program Files\ApolloVibe` by
-> [MultiSeat](https://github.com/vibesoftwarecoder/MultiSeat) — deliberately separate from a
-> standalone Apollo install, so the two can coexist.
->
-> **Where to report a problem:**
->
-> | what is wrong | where it goes |
-> |---|---|
-> | Streaming, encoding, capture, host audio or input in ApolloVibe | **here** |
-> | The client: seat discovery, gamepad, microphone passthrough | [MoonlightVibe](https://github.com/vibesoftwarecoder/MoonlightVibe/issues) |
-> | A seat will not provision, or a seat streams the wrong desktop | [MultiSeat](https://github.com/vibesoftwarecoder/MultiSeat/issues) |
->
-> A failure that looks like a MultiSeat provisioning bug is often an ApolloVibe one, so if you are
-> unsure, file it either way and we will move it.
->
-> **Problems that turn out to come from upstream Apollo still belong here.** If a fix belongs
-> upstream we will take it there ourselves — working out whose code it is is our job, not yours.
-
-
-**ApolloVibe** is a Windows game streaming host. It is built for [MultiSeat](https://github.com/vibesoftwarecoder/MultiSeat), which runs several Moonlight streaming sessions on one machine, and it also works on its own.
-
-It is a fork of [ClassicOldSong/Apollo](https://github.com/ClassicOldSong/Apollo). The microphone passthrough patches from [logabell](https://github.com/logabell/Apollo) are rebased onto it, and this fork adds the features in the table below.
+  <p>
+    <a href="https://github.com/Bish-Mikh/ApolloVibe/releases/latest">
+      <img src="https://img.shields.io/github/v/release/Bish-Mikh/ApolloVibe?label=Download%20Windows%20x64&color=7C4DFF&style=for-the-badge" alt="Download Latest Release" />
+    </a>
+    <a href="https://github.com/Bish-Mikh/Super-Artemis/releases/latest">
+      <img src="https://img.shields.io/badge/Android%20Client-Super--Artemis-2EA44F?style=for-the-badge" alt="Super-Artemis Android Client" />
+    </a>
+    <img src="https://img.shields.io/badge/Platform-Windows%20x64-5865F2?style=for-the-badge" alt="Windows x64" />
+    <img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge" alt="GPL-3.0" />
+  </p>
+</div>
 
 ---
 
-## What's different from upstream Apollo
+## Key Engineering Highlights
 
-| Feature | ApolloVibe | Upstream Apollo |
-|---|---|---|
-| Microphone passthrough | ✅ `stream_mic = enabled`, played into the Steam Streaming Microphone | ❌ Not available |
-| Second video stream | ✅ A second picture in the same session: one host window, or a whole display the host makes. Off by default | ❌ Not available |
-| USB forwarding | ✅ A paired client can share a USB device with the host. Experimental, off by default | ❌ Not available |
-| Multi-instance isolation | ✅ `file_state` is written per seat, so each instance has its own UUID | ⚠️ All instances share the UUID by default |
-| MultiSeat auto-config | ✅ MultiSeat generates the config for each seat | Manual |
-| Branding | ApolloVibe | Apollo |
+Designed to pair natively with **[Super-Artemis](https://github.com/Bish-Mikh/Super-Artemis/releases/latest)** — **zero Python**, **zero external helper scripts**, and **~20 MB RAM** footprint.
 
-Everything else is inherited from ClassicOldSong/Apollo: virtual displays, NVENC, AMF and AV1 encoding, HDR, the permission system, clipboard sync and controller input.
+### ⚙️ Native C++ Companion Bridge (`--companion-worker`)
+- **Nested Job Object Supervision**: Spawned automatically by `Sunshine.exe` (`NT AUTHORITY\SYSTEM`) inside a Nested Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and launched into the active logged-in desktop session (`Session 1`, Medium IL) for direct interactive clipboard and Desktop access.
+- **Event-Driven Win32 Clipboard Listener**: Hidden top-level STA `HWND` using `AddClipboardFormatListener` (`WM_CLIPBOARDUPDATE`) with retry-safe `OpenClipboard`, `WM_ENDSESSION` handling, and permissive stop-event DACL for instant (<50 ms) clean teardown when `ApolloService` stops.
 
----
+### 📋 2-Way Live Clipboard Sync (Text + Images + Screenshots)
+- **PC → Android**: Syncs consecutive text copies and Windows `Win+Shift+S` screenshots directly into Android/Samsung Clipboard History in exact order.
+- **Android → PC**: Writes incoming text and hardware screenshots in both `PNG` and `CF_DIB` formats with automatic 24-bit RGB normalization (`1600px` max dimension, `<= 2.2 MB` PNG cap) so Windows 11 `Win+V` clipboard history never drops high-resolution phone/tablet screenshots.
 
-## Download
+### 📁 2-Way Unlimited-Size File Sharing
+- Streams files of any size in **512 KB** chunks directly over LAN/Wi-Fi.
+- Automatically registers a Windows right-click **`Send to → Super-Artemis`** shortcut (`sunshine.exe --send-file`) for instant PC-to-Android transfers.
+- Saves incoming Android files directly to the active user's `Desktop`.
 
-Get the latest release from the [Releases page](https://github.com/vibesoftwarecoder/ApolloVibe/releases/latest).
-
-> **Using MultiSeat?** You don't need to install ApolloVibe by hand. The MultiSeat prerequisites script downloads and installs it for you.
-
----
-
-## Usage with MultiSeat
-
-MultiSeat manages ApolloVibe completely. Each seat gets its own ApolloVibe process, config folder, port range and state file, so there is nothing to set up by hand.
-
-See the [MultiSeat README](https://github.com/vibesoftwarecoder/MultiSeat) for the full setup.
-
-## Usage on its own
-
-ApolloVibe is a drop-in replacement for Apollo. The config format is the same, so the [Sunshine documentation](https://docs.lizardbyte.dev/projects/sunshine) applies. The options this fork adds are in [docs/configuration.md](docs/configuration.md).
+### 🔐 Granular Web UI Permissions & USB/IP Polish
+- **Per-Client Web UI Controls**: Enforces `Clipboard Images`, `File Upload`, and `File Download` permissions per paired client live inside the Companion Bridge.
+- **Low-Latency USB/IP Tunnel**: Enables `tcp::no_delay(true)` on the encrypted USB/IP reverse tunnel and removes the intrusive yellow USB warning banner.
 
 ---
 
-## Second video stream
+## Quick Install (Windows x64)
 
-A session can carry a second picture next to the first. A client that supports it, such as [MoonlightVibe](https://github.com/vibesoftwarecoder/MoonlightVibe), shows the two in two windows. The second picture is one of two things:
-
-- **A window.** The host captures one window, picked by its title. It follows the window if it moves, raises it when the stream starts, and ends the stream if the window stays gone for `capture_window_wait_timeout` seconds.
-- **A whole display.** The host makes a virtual display of the size the client asked for, and captures it. Windows you drag onto it show up in the second picture. The host removes the display when the second stream ends.
-
-Turn it on in the config:
-
-```
-second_video_stream = enabled
-```
-
-Where each kind works:
-
-| Where the host runs | A window | A whole display |
-|---|---|---|
-| The console session (the main desktop) | ✅ | ✅ |
-| A MultiSeat seat | ✅ | ❌ The client gets one stream |
-
-A seat cannot make a display because its remote-desktop session belongs to the remote-desktop display driver, and Windows will not let a new display join it. On a seat, choose a window.
-
-The second stream uses its own capture thread and encoder, so it never interrupts the first. With the setting off, which is the default, a session is exactly as it was. A client that does not ask for it never notices.
-
-## Microphone passthrough
-
-ApolloVibe takes Opus microphone packets from a compatible client, decodes them on the host and plays them into `Speakers (Steam Streaming Microphone)`. Applications should pick `Microphone (Steam Streaming Microphone)` as their input.
-
-Turn it on with `stream_mic = enabled`. It needs a compatible client, and [MoonlightVibe](https://github.com/vibesoftwarecoder/MoonlightVibe) is the recommended one.
-
-## USB forwarding (experimental)
-
-A paired client can share one of its USB devices with this host, which then sees it as if it were plugged in. It is off by default and Windows only. It needs the `usbip-win2` driver on the host, the setting `usb_forwarding_enabled = enabled`, and the USB permission granted to the client in the client list.
-
-Read the warning in [docs/configuration.md](docs/configuration.md) before you turn it on. Giving a client this permission is the same as giving it physical USB access.
-
-## Multi-instance support
-
-Every ApolloVibe instance needs its own `file_state` path. Without one, all instances share the same UUID and Moonlight treats them as the same server. If you run several instances by hand, add this to each instance's `sunshine.conf`:
-
-```
-file_state = C:\path\to\this-instance\config\sunshine_state.json
-```
-
-MultiSeat does this for you.
+1. Download **`apollovibe-windows-x64.zip`** from [**Releases**](https://github.com/Bish-Mikh/ApolloVibe/releases/latest).
+2. Stop `ApolloService` (ensure `sunshine.exe` and `sunshinesvc.exe` are stopped).
+3. Extract into `C:\Program Files\Apollo\` (keep your existing `config\` folder intact).
+4. Start `ApolloService` and pair with **[Super-Artemis](https://github.com/Bish-Mikh/Super-Artemis/releases/latest)**.
 
 ---
 
-## Building
+## Upstream Base & Credits
 
-ApolloVibe builds the same way as ClassicOldSong/Apollo: **MSYS2 UCRT64** with GCC, Ninja and pkg-config. MSVC is not supported.
+Built on [**vibesoftwarecoder/ApolloVibe**](https://github.com/vibesoftwarecoder/ApolloVibe) (`v2026.6.1-ms8`), which builds on [**ClassicOldSong/Apollo**](https://github.com/ClassicOldSong/Apollo) and [**LizardByte/Sunshine**](https://github.com/LizardByte/Sunshine).
 
-```bash
-# In an MSYS2 UCRT64 terminal
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-```
-
-See [ClassicOldSong/Apollo](https://github.com/ClassicOldSong/Apollo) for the full dependency list.
-
----
-
-## License
-
-ApolloVibe is licensed under the same terms as Sunshine — [GPL-3.0](LICENSE).
-
-Microphone passthrough patches by [logabell](https://github.com/logabell/Apollo), rebased and maintained here.
+Licensed under the **GNU General Public License v3.0 (GPL-3.0)**.
