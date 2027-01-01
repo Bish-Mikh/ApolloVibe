@@ -35,7 +35,8 @@ Designed to pair natively with **[Super-Artemis](https://github.com/Bish-Mikh/Su
 
 ### 🔐 Granular Web UI Permissions & USB/IP Polish
 - **Per-Client Web UI Controls**: Enforces `Clipboard Images`, `File Upload`, and `File Download` permissions per paired client live inside the Companion Bridge.
-- **Low-Latency USB/IP Tunnel**: Enables `tcp::no_delay(true)` on the encrypted USB/IP reverse tunnel and removes the intrusive yellow USB warning banner.
+- **Low-Latency, Persistent USB/IP Tunnel**: Enables `tcp::no_delay(true)` on the encrypted USB/IP reverse tunnel, removes the intrusive yellow USB warning banner, and keeps USB/IP forwarding alive across temporary stream disconnects until the session is explicitly quit.
+- **Prep-Command Safe Audio & Microphone Redirection**: Automatically re-probes `audio_control` and `Steam Streaming Microphone` after `global_prep_cmd` enables virtual audio devices, preventing `Client microphone redirection is unavailable` / no-audio lockouts when virtual displays disconnect physical HDMI audio before prep commands run.
 
 ---
 
