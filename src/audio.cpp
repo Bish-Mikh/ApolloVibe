@@ -74,6 +74,39 @@ namespace audio {
       static audio_ctx_ref_t ref;
       return ref;
     }
+
+    std::mutex &audio_ctx_reinit_mutex() {
+      static std::mutex mutex;
+      return mutex;
+    }
+
+    bool ensure_audio_control(audio_ctx_t &ctx) {
+      std::lock_guard lock(audio_ctx_reinit_mutex());
+      if (ctx.control) {
+        return true;
+      }
+
+      // If display_device acquired audio_ctx_ref before global_prep_cmd enabled virtual audio devices,
+      // start_audio_control() may have cached a null control. Re-probe now that prep commands have run.
+      constexpr int max_attempts = 10;
+      for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        auto control = platf::audio_control();
+        if (control) {
+          auto sink = control->sink_info();
+          if (sink) {
+            ctx.sink = std::move(*sink);
+            ctx.control = std::move(control);
+            BOOST_LOG(info) << "Re-initialized audio control after audio devices became available"sv;
+            return true;
+          }
+        }
+        if (attempt + 1 < max_attempts) {
+          std::this_thread::sleep_for(150ms);
+        }
+      }
+
+      return false;
+    }
   }  // namespace
 
   static int start_audio_control(audio_ctx_t &ctx);
@@ -206,10 +239,10 @@ namespace audio {
       return;
     });
 
-    auto &control = ref->control;
-    if (!control) {
+    if (!ensure_audio_control(*ref)) {
       return;
     }
+    auto &control = ref->control;
 
     // Order of priority:
     // 1. Virtual sink
@@ -310,6 +343,7 @@ namespace audio {
   }
 
   bool is_audio_ctx_sink_available(const audio_ctx_t &ctx) {
+    std::lock_guard lock(audio_ctx_reinit_mutex());
     if (!ctx.control) {
       return false;
     }
@@ -329,12 +363,22 @@ namespace audio {
     }
 
     auto &ref = held_ref;
-    if (!ref || !ref->control) {
+    if (!ref || !ensure_audio_control(*ref)) {
       mic_debug_on_backend_error("Audio control is unavailable; microphone redirection could not initialize");
       return -1;
     }
 
-    return ref->control->init_mic_redirect_device();
+    constexpr int max_attempts = 10;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+      if (ref->control->init_mic_redirect_device() == 0) {
+        return 0;
+      }
+      if (attempt + 1 < max_attempts) {
+        std::this_thread::sleep_for(150ms);
+      }
+    }
+
+    return -1;
   }
 
   void release_mic_redirect_device() {
@@ -608,8 +652,9 @@ namespace audio {
   }
 
   void stop_audio_control(audio_ctx_t &ctx) {
+    std::lock_guard lock(audio_ctx_reinit_mutex());
     // restore audio-sink if applicable
-    if (!ctx.restore_sink) {
+    if (!ctx.restore_sink || !ctx.control) {
       return;
     }
 
