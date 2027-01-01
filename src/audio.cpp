@@ -239,7 +239,7 @@ namespace audio {
       return;
     });
 
-    if (!ensure_audio_control(*ref)) {
+    if (!ensure_audio_control(*ref.get())) {
       return;
     }
     auto &control = ref->control;
@@ -363,7 +363,7 @@ namespace audio {
     }
 
     auto &ref = held_ref;
-    if (!ref || !ensure_audio_control(*ref)) {
+    if (!ref || !ensure_audio_control(*ref.get())) {
       mic_debug_on_backend_error("Audio control is unavailable; microphone redirection could not initialize");
       return -1;
     }
